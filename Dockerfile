@@ -131,16 +131,6 @@ RUN safe_sed() { \
 ############################
 FROM alpine:${ALPINE_VERSION}
 
-# BEGIN base-fixes
-# Security fixes for packages that come with the base image, which stay at the
-# base image's versions until Alpine publishes a new one. The Alpine bump job
-# in maintenance-updates.yml deletes this whole block, markers included: a new
-# base image already contains the fixes. Keep the markers as they are.
-RUN apk --no-cache --no-progress add \
-    libcrypto3=3.5.10-r0 \
-    libssl3=3.5.10-r0
-# END base-fixes
-
 ARG IMAGE_VERSION=N/A \
     BUILD_DATE=N/A \
     OCSERV_VERSION=1.6.0
@@ -158,21 +148,34 @@ LABEL org.opencontainers.image.title="OpenConnect VPN Server (ocserv) Docker con
       com.ocserv.url="https://www.infradead.org/ocserv/" \
       com.ocserv.documentation="https://ocserv.gitlab.io/www/manual.html"
 
-RUN apk --no-cache --no-progress add \
-    gnutls=3.8.14-r0 \
-    gnutls-utils=3.8.14-r0 \
-    p11-kit=0.26.2-r0 \
-    libnl3=3.11.0-r0 \
-    libseccomp=2.6.1-r0 \
-    libev=4.33-r1 \
-    lz4-libs=1.10.0-r1 \
-    protobuf-c=1.5.2-r2 \
-    talloc=2.4.4-r1 \
-    ca-certificates=20261020-r0 \
-    shadow=4.20.4-r0 \
-    libcap=2.78-r0 \
-    nftables=1.1.6-r1 \
-    readline=8.3.3-r1
+# Security fixes for packages that come with the base image (busybox, OpenSSL,
+# zlib) go between the first two echo lines, as an `apk add` of their own:
+#     apk --no-cache --no-progress add \
+#         busybox=1.38.0-r10 \
+#         && \
+# They share this step's layer, and the Alpine bump empties that section: a
+# new base image already contains the fixes. Keep the echo lines as they are.
+RUN echo "**** install security fix packages ****" && \
+    apk --no-cache --no-progress add \
+        libcrypto3=3.5.10-r0 \
+        libssl3=3.5.10-r0 \
+        && \
+    echo "**** install mandatory packages ****" && \
+    apk --no-cache --no-progress add \
+        gnutls=3.8.14-r0 \
+        gnutls-utils=3.8.14-r0 \
+        p11-kit=0.26.2-r0 \
+        libnl3=3.11.0-r0 \
+        libseccomp=2.6.1-r0 \
+        libev=4.33-r1 \
+        lz4-libs=1.10.0-r1 \
+        protobuf-c=1.5.2-r2 \
+        talloc=2.4.4-r1 \
+        ca-certificates=20261020-r0 \
+        shadow=4.20.4-r0 \
+        libcap=2.78-r0 \
+        nftables=1.1.6-r1 \
+        readline=8.3.3-r1
 
 # One COPY to bring everything in
 COPY --from=rootfs /rootfs/ /

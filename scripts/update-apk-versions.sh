@@ -22,8 +22,23 @@
 # package in one of the two forms above. A package line in any other form
 # (`name~version`, `name=${variable}`) is left alone.
 #
-# Usage: ./scripts/update-apk-versions.sh <path/to/Dockerfile>
-# If no argument is provided, it defaults to "Dockerfile" in the current directory.
+# Security fixes for packages that come with the base image (busybox, OpenSSL,
+# zlib, ...) are pinned in a section of their own inside a RUN step, so they
+# cost no extra layer:
+#     RUN echo "**** install security fix packages ****" && \
+#         apk --no-cache --no-progress add \
+#             busybox=1.38.0-r10 \
+#             && \
+#         echo "**** install mandatory packages ****" && \
+# The section is everything between that first echo line and the next
+# `echo "**** ..."` line. Its pins are kept current like any other. A new base
+# image already contains the fixes: with --drop-security-fixes the section is
+# emptied (the echo line stays) before the pins are refreshed. The workflow
+# that raises the Alpine version calls the script that way; the script itself
+# never changes the Alpine version, it works with the one in the Dockerfile.
+#
+# Usage: ./scripts/update-apk-versions.sh [--drop-security-fixes] <path/to/Dockerfile>
+# If no path is provided, it defaults to "Dockerfile" in the current directory.
 # Environment:
 #   APK_MIRROR  Alpine mirror. Default: https://dl-cdn.alpinelinux.org/alpine
 #   APK_ARCHES  Architectures to use instead of the mirror's list, space
@@ -31,7 +46,17 @@
 
 set -eu
 
-DOCKERFILE="${1:-Dockerfile}"
+DROP_SECURITY_FIXES=0
+DOCKERFILE=""
+for arg in "$@"; do
+    case "$arg" in
+        --drop-security-fixes) DROP_SECURITY_FIXES=1 ;;
+        -*) echo "Error: unknown option '$arg'"; exit 2 ;;
+        *)  if [ -n "$DOCKERFILE" ]; then echo "Error: more than one Dockerfile given"; exit 2; fi
+            DOCKERFILE="$arg" ;;
+    esac
+done
+DOCKERFILE="${DOCKERFILE:-Dockerfile}"
 APK_MIRROR="${APK_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}"
 
 if [ ! -f "$DOCKERFILE" ]; then
@@ -92,11 +117,42 @@ for arch in $APK_ARCHES; do
 done
 echo
 
-# --- 4. Rewrite the pin lines ---
+# --- 4. Empty the security fix sections (only with --drop-security-fixes) ---
+# Prints the Dockerfile without the lines between the "install security fix
+# packages" echo and the next `echo "**** ..."` line, and one line per removed
+# pin, "<pkg> TAB <pin>", to $WORK_DIR/removed. A section that runs to the end
+# of its RUN step takes the echo line's trailing `&& \` with it.
+: > "$WORK_DIR/removed"
+if [ "$DROP_SECURITY_FIXES" = 1 ]; then
+    awk -v removed="$WORK_DIR/removed" '
+    {
+        if (insec) {
+            if ($0 ~ /echo "\*\*\*\* /) { insec = 0; print held; held = ""; print; next }
+            line = $0
+            if (match(line, /^[ \t]+[a-z0-9][a-z0-9+._-]*[=~]/)) {
+                sub(/^[ \t]+/, "", line); sub(/[ \t]*(&&)?[ \t]*\\?[ \t]*$/, "", line)
+                pkg = line; sub(/[=~].*$/, "", pkg)
+                print pkg "\t" line >> removed
+            }
+            if ($0 !~ /\\[ \t]*$/) {
+                sub(/[ \t]*&&[ \t]*\\[ \t]*$/, "", held); print held; held = ""; insec = 0
+            }
+            next
+        }
+        if ($0 ~ /echo "\*\*\*\* install security fix packages \*\*\*\*"/ && $0 ~ /\\[ \t]*$/) { insec = 1; held = $0; next }
+        print
+    }
+    END { if (held != "") print held }' "$DOCKERFILE" > "$WORK_DIR/Dockerfile.in"
+else
+    cat "$DOCKERFILE" > "$WORK_DIR/Dockerfile.in"
+fi
+
+# --- 5. Rewrite the pin lines ---
 # awk reads the version table, then the Dockerfile. It prints the new
 # Dockerfile and writes one report line per package to $WORK_DIR/report:
 #   "U <pkg> TAB <old> TAB <new>"  updated      "S <pkg> TAB <why>"  skipped
 #   "K <pkg> TAB <pins>"           up to date
+#   "W <pkg> TAB <architectures>"  also: the package is missing on these architectures
 awk -v arches="$APK_ARCHES" -v report="$WORK_DIR/report" '
 function describe(val,    s) {
     # A plain version as it is; a case expression as "riscv64: 1 ; rest: 2".
@@ -111,10 +167,10 @@ function describe(val,    s) {
 }
 function pins_for(pkg,    i, a, v, have, nv, vers, cnt, rest, groups, order, ng, out) {
     # The value to pin pkg to, or "" when no architecture has the package.
-    have = 0; nv = 0
+    have = 0; nv = 0; missing = ""
     for (i = 1; i <= na; i++) {
         a = arch[i]
-        if (!((a, pkg) in ver)) continue
+        if (!((a, pkg) in ver)) { missing = missing (missing == "" ? "" : " ") a; continue }
         v = ver[a, pkg]; have++
         if (!(v in cnt)) { cnt[v] = 0; vers[++nv] = v }
         cnt[v]++
@@ -152,6 +208,9 @@ FNR == NR { if (!(($1, $2) in ver)) ver[$1, $2] = $3; next }
             print "S " pkg "\tno exact pin (" pkg "~" val ")" >> report
         } else if (val ~ /^[0-9][A-Za-z0-9._]*-r[0-9]+$/ || val ~ /^"\$\(case "\$\(apk --print-arch\)" in .* esac\)"$/) {
             new = pins_for(pkg)
+            # The pin is still written from the architectures that have the package, but an image
+            # for one that does not cannot be built: say so instead of leaving it to the build.
+            if (new != "" && missing != "") print "W " pkg "\t" missing >> report
             if (new == "") {
                 print "S " pkg "\tno architecture has this package" >> report
             } else if (new != val) {
@@ -168,19 +227,36 @@ FNR == NR { if (!(($1, $2) in ver)) ver[$1, $2] = $3; next }
     }
     if (line ~ /apk --no-cache --no-progress add/) inlist = 1
     print line
-}' "$WORK_DIR/versions" "$DOCKERFILE" > "$WORK_DIR/Dockerfile"
+}' "$WORK_DIR/versions" "$WORK_DIR/Dockerfile.in" > "$WORK_DIR/Dockerfile"
 
-# --- 5. Report and count ---
+# --- 6. Report and count ---
 UPDATED_PACKAGES=""
 TOTAL_PACKAGES=0
 UPDATED_COUNT=0
+MISSING_PACKAGES=""
 TAB=$(printf '\t')
+
+REMOVED_FIXES=""
+REMOVED_COUNT=0
+while IFS= read -r entry; do
+    echo "Removing security fix '${entry#*"$TAB"}': the new base image contains it"
+    REMOVED_COUNT=$((REMOVED_COUNT + 1))
+    REMOVED_FIXES="${REMOVED_FIXES:+$REMOVED_FIXES
+}- ${entry#*"$TAB"}"
+done < "$WORK_DIR/removed"
 
 while IFS= read -r entry; do
     kind=${entry%% *}
     rest=${entry#* }
     pkg=${rest%%"$TAB"*}
     info=${rest#*"$TAB"}
+    if [ "$kind" = W ]; then
+        echo "Warning: '$pkg' is not in the package index of: $info. An image for that architecture cannot be built until it is."
+        [ -z "${GITHUB_ACTIONS:-}" ] || echo "::warning::APK package '$pkg' is missing on: $info - the image cannot be built for that architecture"
+        MISSING_PACKAGES="${MISSING_PACKAGES:+$MISSING_PACKAGES
+}- $pkg (missing on: $info)"
+        continue
+    fi
     TOTAL_PACKAGES=$((TOTAL_PACKAGES + 1))
     case "$kind" in
         K)  echo "'$pkg' is up-to-date ($info)." ;;
@@ -204,15 +280,19 @@ if [ "$TOTAL_PACKAGES" -eq 0 ]; then
     exit 1
 fi
 
-# --- 6. Write the Dockerfile ---
-if [ "$UPDATED_COUNT" -gt 0 ]; then
+# --- 7. Write the Dockerfile ---
+if ! cmp -s "$WORK_DIR/Dockerfile" "$DOCKERFILE"; then
     cat "$WORK_DIR/Dockerfile" > "$DOCKERFILE"
 fi
 
-# --- 7. Output summary ---
+# --- 8. Output summary ---
 echo "=== UPDATE SUMMARY ==="
 echo "Total packages checked: $TOTAL_PACKAGES"
 echo "Packages updated: $UPDATED_COUNT"
+if [ "$DROP_SECURITY_FIXES" = 1 ]; then
+    echo "Security fixes removed: $REMOVED_COUNT"
+    [ "$REMOVED_COUNT" -eq 0 ] || echo "$REMOVED_FIXES"
+fi
 
 if [ $UPDATED_COUNT -gt 0 ]; then
     echo "Updated packages:"
@@ -223,6 +303,11 @@ else
     echo "No packages were updated."
     echo "✅ All packages are up-to-date."
     UPDATE_EXIT_CODE=0
+fi
+
+if [ -n "$MISSING_PACKAGES" ]; then
+    echo "Packages missing on an architecture:"
+    echo "$MISSING_PACKAGES"
 fi
 
 # Set GitHub Actions environment variables and outputs (only if running in GitHub Actions)
@@ -247,6 +332,13 @@ if [ -n "${GITHUB_OUTPUT:-}" ]; then
     {
         echo "total_packages=$TOTAL_PACKAGES"
         echo "updated_count=$UPDATED_COUNT"
+        echo "security_fixes_removed_count=$REMOVED_COUNT"
+        echo "security_fixes_removed<<EOF"
+        echo "${REMOVED_FIXES:-None}"
+        echo "EOF"
+        echo "packages_missing<<EOF"
+        echo "${MISSING_PACKAGES:-None}"
+        echo "EOF"
         
         if [ $UPDATED_COUNT -gt 0 ]; then
             echo "packages_updated<<EOF"
