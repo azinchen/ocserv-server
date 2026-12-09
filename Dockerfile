@@ -18,7 +18,7 @@ RUN set -eux && \
         readline-dev=8.3.3-r1 \
         libtasn1-dev=4.21.0-r0 \
         talloc-dev=2.4.4-r1 \
-        libseccomp-dev=2.6.1-r0 \
+        libseccomp-dev=2.6.2-r0 \
         libnl3-dev=3.11.0-r0 \
         libev-dev=4.33-r1 \
         lz4-dev=1.10.0-r1 \
@@ -26,7 +26,7 @@ RUN set -eux && \
         linux-headers=7.0.0-r1 \
         curl=8.23.0-r0 \
         tar=1.35-r5 \
-        xz=5.8.4-r0 \
+        xz=5.8.5-r0 \
         && \
     curl -fsSL "https://www.infradead.org/ocserv/download/ocserv-${OCSERV_VERSION}.tar.xz" -o /tmp/ocserv.tar.xz && \
     tar -C /tmp -xf /tmp/ocserv.tar.xz && \
@@ -56,7 +56,7 @@ RUN echo "**** install security fix packages ****" && \
     echo "**** install mandatory packages ****" && \
     apk --no-cache --no-progress add \
         tar=1.35-r5 \
-        xz=5.8.4-r0 \
+        xz=5.8.5-r0 \
         wget=1.25.0-r3 \
         && \
     echo "**** create folders ****" && \
@@ -163,7 +163,7 @@ RUN apk --no-cache --no-progress add \
     gnutls-utils=3.8.14-r0 \
     p11-kit=0.26.2-r0 \
     libnl3=3.11.0-r0 \
-    libseccomp=2.6.1-r0 \
+    libseccomp=2.6.2-r0 \
     libev=4.33-r1 \
     lz4-libs=1.10.0-r1 \
     protobuf-c=1.5.2-r2 \
