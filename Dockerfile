@@ -5,7 +5,7 @@ ARG ALPINE_VERSION=3.25.0
 ############################
 FROM alpine:${ALPINE_VERSION} AS ocserv-build
 
-ARG OCSERV_VERSION=1.6.0
+ARG OCSERV_VERSION=1.6.1
 
 RUN set -eux && \
     apk --no-cache --no-progress add \
@@ -133,7 +133,7 @@ FROM alpine:${ALPINE_VERSION}
 
 ARG IMAGE_VERSION=N/A \
     BUILD_DATE=N/A \
-    OCSERV_VERSION=1.6.0
+    OCSERV_VERSION=1.6.1
 
 LABEL org.opencontainers.image.title="OpenConnect VPN Server (ocserv) Docker container" \
       org.opencontainers.image.description="OpenConnect VPN Server (ocserv) in a Docker container with s6-overlay" \
