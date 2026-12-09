@@ -220,8 +220,11 @@ EOF
 # of a client trace. Scoped by iifname to the tunnel: the container's own
 # traffic (health probes, fetches) is untouched. A packet looping THROUGH this
 # node would never expire; the fail-closed forward policy rules that out. An
-# invalid value or a rule the kernel refuses stops startup - an exposed
-# topology is worse than a stopped container. TTL_INC (per-node hop hiding) is
+# invalid value stops startup - an exposed topology is worse than a stopped
+# container. A rule the kernel refuses does not: the kill switch does not
+# depend on it and such a kernel has no other way to rewrite the TTL, so the
+# rewrite is skipped with a warning (IPv4 alone is kept when only the IPv6
+# hop-limit rule is refused). TTL_INC (per-node hop hiding) is
 # reserved for a later phase: nft has no increment expression and it would
 # need the xt TTL/HL compat targets. Refuse it rather than silently ignore it.
 if [ -n "$ttl_inc" ]; then
@@ -238,27 +241,38 @@ if [ -n "$ttl_set" ]; then
         log_error "[INIT-NAT] Invalid TTL_SET '$ttl_set' (expected an integer 1-255, no leading zeros)"
         sleep infinity
     fi
-    ttl_rules=""
+    ttl_rules4=""
+    ttl_rules6=""
     for dev in $mss_devs; do
-        ttl_rules="$ttl_rules
+        ttl_rules4="$ttl_rules4
         iifname \"$vpn_ifname\" oifname \"$dev\" ip ttl set $ttl_set"
         if [ "$ipv6_forward" = "1" ]; then
-            ttl_rules="$ttl_rules
+            ttl_rules6="$ttl_rules6
         iifname \"$vpn_ifname\" oifname \"$dev\" ip6 hoplimit set $ttl_set"
         fi
     done
-    log "[INIT-NAT] Setting client TTL/hop-limit to $ttl_set on egress via $mss_devs"
-    nft delete table inet ocserv_ttl 2>/dev/null || true
-    if ! nft -f - <<EOF
+    # Load the table with the given rules; fails when the kernel refuses them
+    load_ttl_table() {
+        nft delete table inet ocserv_ttl 2>/dev/null || true
+        nft -f - 2>/dev/null <<EOF
 table inet ocserv_ttl {
     chain postrouting {
-        type filter hook postrouting priority mangle; policy accept;$ttl_rules
+        type filter hook postrouting priority mangle; policy accept;$1
     }
 }
 EOF
-    then
-        log_error "[INIT-NAT] TTL_SET rules failed to load; refusing to start with the topology exposed"
-        sleep infinity
+    }
+    if load_ttl_table "$ttl_rules4$ttl_rules6"; then
+        if [ -n "$ttl_rules6" ]; then
+            log "[INIT-NAT] Setting client TTL/hop-limit to $ttl_set on egress via $mss_devs"
+        else
+            log "[INIT-NAT] Setting client TTL to $ttl_set on egress via $mss_devs"
+        fi
+    elif [ -n "$ttl_rules6" ] && load_ttl_table "$ttl_rules4"; then
+        log_error "[INIT-NAT] Warning: TTL_SET=$ttl_set: the host kernel refused the IPv6 hop-limit rule - setting the IPv4 TTL only, on egress via $mss_devs"
+    else
+        nft delete table inet ocserv_ttl 2>/dev/null || true
+        log_error "[INIT-NAT] Warning: TTL_SET=$ttl_set is not available: the host kernel refused the TTL rule - continuing without it"
     fi
 fi
 
