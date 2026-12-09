@@ -96,7 +96,8 @@ It also normalizes what the next hop sees regardless of how deep the cascade is 
 Notes:
 
 - Only traffic **from the tunnel** (`iifname vpns*`) is rewritten; the container's own traffic (health probes, bypass fetches) is untouched.
-- Must be an integer `1`–`255`. An invalid value, or a rule the kernel refuses, **stops the container** with a clear log line rather than silently running with the topology exposed. Unset means no rule at all — behavior is byte-identical to before.
+- Must be an integer `1`–`255`. An invalid value **stops the container** with a clear log line rather than silently running with the topology exposed. Unset means no rule at all — behavior is byte-identical to before.
+- A rule the host kernel refuses does not stop the container: a container cannot change the host kernel, and the kill switch does not depend on these rules. If only the IPv6 hop-limit rule is refused, the IPv4 TTL is still rewritten and the log says `Warning: TTL_SET=64: the host kernel refused the IPv6 hop-limit rule - setting the IPv4 TTL only`. If the IPv4 rule is refused too, nothing is rewritten, the log says `Warning: TTL_SET=64 is not available: the host kernel refused the TTL rule - continuing without it`, and the hops stay visible in a client trace.
 - A packet that loops *through* a rewriting node would never expire. The rules are bound to the tunnel ingress and the egress interfaces (never "all interfaces") and the forward policy is fail-closed, so such a loop cannot form.
 - With `TTL_SET` on, a traceroute **past** this server shows nothing — expected, but remember it when debugging a downstream path. Temporarily unset it if you need to trace the cascade.
 - `TTL_INC` (hiding *this* node from a trace by cancelling its own decrement) is the same feature's second phase across the cascade images. nftables has no increment expression, so it is not implemented here yet; setting it stops the container instead of being silently ignored.
