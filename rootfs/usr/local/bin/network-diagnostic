@@ -205,15 +205,8 @@ trace_pretty() { # $1 = trace body -> "IP (City, CC - org)" (geo falls back to l
     printf '%s (%s)\n' "$_tp_ip" "${_tp_g:-$(trace_field "$1" loc)}"
 }
 
-# Count entries of an nft set without dumping it (country pools are huge).
-# Interval sets report merged intervals, not source lines. Strip the
-# "elements = {" framing before counting - every real element contains a
-# digit or a colon, the framing words do not.
-nft_set_count() { # $1 = set name (in table inet ocserv_bypass)
-    nft list set inet ocserv_bypass "$1" 2>/dev/null \
-        | sed -n '/elements = {/,/}/p' | sed 's/.*{//; s/}.*//' | tr ',' '\n' \
-        | grep -c '[0-9:]' || true
-}
+# Count entries of a bypass set without dumping it (country pools are huge)
+nft_set_count() { fw_set_count "$1"; }
 
 hb() { # human-readable byte count
     awk -v b="$1" 'BEGIN {
@@ -427,8 +420,13 @@ if [ "$MODE" = "explain" ]; then
     if [ -n "$_pools" ] && [ -f "$vpngw_state_dir/bypass_pools" ]; then
         while read -r _p; do
             case " $_pools " in *" $_p "*) ;; *) continue ;; esac
-            _hit="$(nft get element inet ocserv_bypass "pool_${_p}_v$_fam" "{ $EXPLAIN_DEST }" 2>/dev/null)" || continue
-            _iv="$(printf '%s\n' "$_hit" | sed -n 's/.*elements = { *\(.*\) *}.*/\1/p' | head -1 | sed 's/[[:space:]]*$//')"
+            if [ "$fw_backend" = "nft" ]; then
+                _hit="$(nft get element inet ocserv_bypass "pool_${_p}_v$_fam" "{ $EXPLAIN_DEST }" 2>/dev/null)" || continue
+                _iv="$(printf '%s\n' "$_hit" | sed -n 's/.*elements = { *\(.*\) *}.*/\1/p' | head -1 | sed 's/[[:space:]]*$//')"
+            else
+                fw_set_has "pool_${_p}_v$_fam" "$EXPLAIN_DEST" || continue
+                _iv=""
+            fi
             _t="$(awk -v p="$_p" '$1 == p { print $2; exit }' "$vpngw_state_dir/bypass_targets" 2>/dev/null)"
             _t="${_t:-direct}"
             case "$_t" in
@@ -609,18 +607,18 @@ if [ "$MODE" = "json" ]; then
         fi
     done
 
-    _nat=false;  nft list table inet ocserv >/dev/null 2>&1 && _nat=true
-    _ks=false;   nft list table inet ocserv_gw >/dev/null 2>&1 && _ks=true
-    _byp=false;  nft list table inet ocserv_bypass >/dev/null 2>&1 && _byp=true
+    _nat=false;  fw_present nat && _nat=true
+    _ks=false;   fw_present killswitch && _ks=true
+    _byp=false;  fw_present bypass && _byp=true
     _run=false;  [ -n "$OCSERV_PID" ] && _run=true
     [ -n "$OCSERV_PID" ] || note_warn "ocserv is not running"
 
-    printf '{"image":{"version":"%s","built":"%s"},"server":{"running":%s,"pid":%s,"version":"%s","clients":%s},"config":{"vpn_subnet":"%s","subnet_match":%s,"camouflage":%s},"direct":{"egress4":%s,"egress6":%s},"gateways":[%s],"clients":[%s],"bypass_pools":[%s],"certificates":[%s],"tables":{"nat":%s,"killswitch":%s,"bypass":%s},"warnings":%s}\n' \
+    printf '{"image":{"version":"%s","built":"%s"},"server":{"running":%s,"pid":%s,"version":"%s","clients":%s},"config":{"vpn_subnet":"%s","subnet_match":%s,"camouflage":%s},"direct":{"egress4":%s,"egress6":%s},"gateways":[%s],"clients":[%s],"bypass_pools":[%s],"certificates":[%s],"firewall":"%s","tables":{"nat":%s,"killswitch":%s,"bypass":%s},"warnings":%s}\n' \
         "$(json_escape "$image_version")" "$(json_escape "$image_build_date")" \
         "$_run" "${OCSERV_PID:-null}" "$(json_escape "$(ocserv --version 2>&1 | head -1)")" "$CONNECTED" \
         "$vpn_subnet" "$_match" "$([ "$(conf_get camouflage)" = "true" ] && echo true || echo false)" \
         "$_d4" "$_d6" "${_j_gws#,}" "${_j_cl#,}" "${_j_pools#,}" "${_j_certs#,}" \
-        "$_nat" "$_ks" "$_byp" "$(warn_count)"
+        "$fw_backend" "$_nat" "$_ks" "$_byp" "$(warn_count)"
     [ "$(warn_count)" = 0 ] || exit 1
     exit 0
 fi
@@ -630,6 +628,7 @@ fi
 hr
 echo "ocserv-server DIAG (full) : $(date -Is 2>/dev/null || date)"
 echo "Image                     : $image_version (built $image_build_date)"
+echo "Firewall backend          : $fw_backend"
 echo "Kernel                    : $(uname -r)"
 echo "ocserv version            : $(ocserv --version 2>&1 | head -1)"
 echo "Server status             : $SERVER_STATE"
@@ -977,7 +976,7 @@ if [ -d "$vpngw_state_dir/sessions" ]; then
                 direct)
                     ip rule show 2>/dev/null | grep -q "from $_ip4 lookup main" \
                         || _bad="$_bad no-policy-rule"
-                    nft get element inet ocserv_gw direct_v4 "{ $_ip4 }" >/dev/null 2>&1 \
+                    fw_set_has direct_v4 "$_ip4" \
                         || _bad="$_bad not-in-direct_v4"
                     ;;
                 *)
@@ -988,10 +987,10 @@ if [ -d "$vpngw_state_dir/sessions" ]; then
                     if [ "$_g4" != "block" ]; then
                         ip rule show 2>/dev/null | grep -q "from $_ip4 lookup $_tbl" \
                             || _bad="$_bad no-v4-policy-rule"
-                        nft get element inet ocserv_gw "gw_${_g}_v4" "{ $_ip4 }" >/dev/null 2>&1 \
+                        fw_set_has "gw_${_g}_v4" "$_ip4" \
                             || _bad="$_bad not-in-gw_${_g}_v4"
                     else
-                        nft get element inet ocserv_gw v4_block "{ $_ip4 }" >/dev/null 2>&1 \
+                        fw_set_has v4_block "$_ip4" \
                             || _bad="$_bad not-in-v4_block"
                     fi
                     if [ "${_ip6:--}" != "-" ]; then
@@ -999,7 +998,7 @@ if [ -d "$vpngw_state_dir/sessions" ]; then
                             ip -6 rule show 2>/dev/null | grep -q "from $_ip6 lookup $_tbl" \
                                 || _bad="$_bad no-v6-policy-rule"
                         else
-                            nft get element inet ocserv_gw v6_block "{ $_ip6 }" >/dev/null 2>&1 \
+                            fw_set_has v6_block "$_ip6" \
                                 || _bad="$_bad not-in-v6_block"
                         fi
                     fi
@@ -1007,7 +1006,7 @@ if [ -d "$vpngw_state_dir/sessions" ]; then
             esac
             if [ "${_bp:--}" != "-" ] && [ "$BYPASS_MODE" = "user" ]; then
                 for _p in $(printf '%s' "$_bp" | tr '+' ' '); do
-                    nft get element inet ocserv_bypass "users_${_p}_v4" "{ $_ip4 }" >/dev/null 2>&1 \
+                    fw_set_has "users_${_p}_v4" "$_ip4" \
                         || _bad="$_bad not-subscribed-to-$_p"
                 done
             fi
@@ -1120,21 +1119,36 @@ if [ "$GW_ACTIVE" = 1 ]; then
 fi
 echo
 
-# ---- nftables ---------------------------------------------------------------
+# ---- Firewall rules -----------------------------------------------------------
 
-section "nftables (ocserv tables; bypass sets suppressed with -t)"
-for _tbl_name in ocserv ocserv_mss ocserv_ttl ocserv_gw; do
-    if nft list table inet "$_tbl_name" >/dev/null 2>&1; then
-        nft list table inet "$_tbl_name" 2>/dev/null
-    else
-        echo "table inet $_tbl_name: not present"
+if [ "$fw_backend" = "nft" ]; then
+    section "nftables (ocserv tables; bypass sets suppressed with -t)"
+    for _tbl_name in ocserv ocserv_mss ocserv_ttl ocserv_gw; do
+        if nft list table inet "$_tbl_name" >/dev/null 2>&1; then
+            nft list table inet "$_tbl_name" 2>/dev/null
+        else
+            echo "table inet $_tbl_name: not present"
+        fi
+        echo
+    done
+    if nft list table inet ocserv_bypass >/dev/null 2>&1; then
+        # -t (terse) suppresses set contents - country pools run to tens of
+        # thousands of entries and would swamp the output.
+        nft -t list table inet ocserv_bypass 2>/dev/null
+        echo
     fi
+else
+    section "iptables (legacy) + ipset (the image's chains; set contents suppressed)"
+    for _fam in $(ipt_families); do
+        for _tbl_name in filter nat mangle; do
+            [ "$_fam$_tbl_name" = "6nat" ] && ! fw_nat6 && { echo "ip6tables nat: not in this kernel"; continue; }
+            if [ "$_fam" = 4 ]; then echo "iptables -t $_tbl_name:"; else echo "ip6tables -t $_tbl_name:"; fi
+            ipt "$_fam" -t "$_tbl_name" -S 2>/dev/null | grep -E 'OCSERV_|OCA_|ocserv_' | sed 's/^/  /' || true
+        done
+    done
     echo
-done
-if nft list table inet ocserv_bypass >/dev/null 2>&1; then
-    # -t (terse) suppresses set contents - country pools run to tens of
-    # thousands of entries and would swamp the output.
-    nft -t list table inet ocserv_bypass 2>/dev/null
+    # header lines only: name, type, number of entries
+    ipset list -t 2>/dev/null | awk '/^Name: oc\./ { n = $2 } /^Number of entries:/ && n != "" { print "ipset " n ": " $4 " entries"; n = "" }'
     echo
 fi
 
@@ -1185,8 +1199,8 @@ if [ -n "$OCSERV_PID" ]; then
 else
     warn "ocserv is NOT running - check docker logs"
 fi
-if nft list table inet ocserv >/dev/null 2>&1; then
-    ok "NAT table (inet ocserv) present"
+if fw_present nat; then
+    ok "NAT rules ($(fw_name nat)) present"
 else
     warn "NAT table missing - client traffic cannot be masqueraded"
 fi
@@ -1196,17 +1210,17 @@ else
     warn "IPv4 forwarding is OFF - set --sysctl net.ipv4.ip_forward=1"
 fi
 if [ "$GW_ACTIVE" = 1 ]; then
-    if nft list table inet ocserv_gw >/dev/null 2>&1; then
-        ok "gateway kill switch (inet ocserv_gw) present"
+    if fw_present killswitch; then
+        ok "gateway kill switch ($(fw_name killswitch)) present"
     else
         warn "gateway mode active but kill switch table is missing"
     fi
 fi
 if [ -f "$vpngw_state_dir/bypass_pools" ]; then
-    if nft list table inet ocserv_bypass >/dev/null 2>&1; then
-        ok "destination-bypass table (inet ocserv_bypass) present"
+    if fw_present bypass; then
+        ok "destination-bypass rules ($(fw_name bypass)) present"
     else
-        warn "bypass configured but its nft table is missing"
+        warn "bypass configured but its rules are missing"
     fi
 fi
 WARNS="$(warn_count)"

@@ -52,6 +52,9 @@ ARG TARGETVARIANT
 ARG PACKAGE="just-containers/s6-overlay"
 ARG PACKAGEVERSION="3.2.3.2"
 
+# nftables is the firewall; iptables-legacy and ipset are its stand-in on
+# kernels built without nftables (NAS units). The iptables package is there
+# for its match and target extensions, which iptables-legacy loads.
 RUN echo "**** install security fix packages ****" && \
     echo "**** install mandatory packages ****" && \
     apk --no-cache --no-progress add \
@@ -155,6 +158,9 @@ LABEL org.opencontainers.image.title="OpenConnect VPN Server (ocserv) Docker con
 #         && \
 # They share this step's layer, and the Alpine bump empties that section: a
 # new base image already contains the fixes. Keep the echo lines as they are.
+# nftables is the firewall; iptables-legacy and ipset are its stand-in on
+# kernels built without nftables (NAS units). The iptables package is there
+# for its match and target extensions, which iptables-legacy loads.
 RUN echo "**** install security fix packages ****" && \
     echo "**** install mandatory packages ****" && \
     apk --no-cache --no-progress add \
@@ -171,6 +177,9 @@ RUN echo "**** install security fix packages ****" && \
         shadow=4.20.4-r1 \
         libcap=2.78-r1 \
         nftables=1.1.7-r1 \
+        iptables=1.8.13-r0 \
+        iptables-legacy=1.8.13-r0 \
+        ipset=7.24-r0 \
         readline=8.3.3-r1
 
 # One COPY to bring everything in

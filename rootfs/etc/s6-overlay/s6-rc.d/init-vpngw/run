@@ -43,7 +43,16 @@ rm -rf "$vpngw_state_dir"
 # Remove destination-bypass machinery from a previous run (rebuilt below when
 # configured). Delete our fwmark policy rules by priority alone - with per-pool
 # targets they may look up the main table or any gateway table.
-nft delete table inet ocserv_bypass 2>/dev/null || true
+bypass_unload_table
+# ... and the iptables backend's "blocked family" rules (rebuilt below)
+n=0
+while [ "$n" -lt 4 ] && ip rule del fwmark "$vpn_block_mark" 2>/dev/null; do
+    n=$((n + 1))
+done
+n=0
+while [ "$n" -lt 4 ] && ip -6 rule del fwmark "$vpn_block_mark" 2>/dev/null; do
+    n=$((n + 1))
+done
 n=0
 while [ "$n" -lt 32 ] && ip rule del priority "$vpn_bypass_rule_prio" 2>/dev/null; do
     n=$((n + 1))
@@ -78,6 +87,17 @@ date +%s > "$vpngw_state_dir/started"
 table="$vpn_gateway_table"
 prio="$vpn_gateway_rule_prio"
 
+# iptables backend: a NAS kernel has no REJECT target. What the nft rules
+# reject is sent to a routing table of one "prohibit" route instead - the
+# kernel then answers with the same ICMP error.
+if [ "$fw_backend" != "nft" ]; then
+    ip route replace prohibit default table "$vpn_block_table"
+    if fw_ipv6; then
+        ip -6 route replace prohibit default table "$vpn_block_table" 2>/dev/null \
+            || log_error "[INIT-VPNGW] Warning: could not add the IPv6 prohibit route; blocked IPv6 is dropped without an answer"
+    fi
+fi
+
 # Per-user mode is active when a static map (VPN_USER_GATEWAY) and/or a map file
 # (VPN_USER_GATEWAY_FILE) is configured. With a file configured the hook is
 # installed even when the map is currently empty, so mappings can be added at
@@ -110,6 +130,10 @@ if [ -n "$vpn_gateways" ] || [ -n "$vpn_gateways_file" ]; then
                 exit 1
                 ;;
         esac
+        if [ "$fw_backend" != "nft" ] && [ "${#name}" -gt "$fw_name_max" ]; then
+            log_error "[INIT-VPNGW] VPN_GATEWAYS: gateway name '$name' is longer than $fw_name_max characters (the limit of the iptables firewall backend)"
+            exit 1
+        fi
         # gw4/gw6 are each an IP, a DNS name or "block" (block that family); gw4
         # "none" means no IPv4 was given at all. A gateway must route a family.
         if [ "$gw4" = "none" ]; then
@@ -149,6 +173,10 @@ if [ -n "$vpn_gateways" ] || [ -n "$vpn_gateways_file" ]; then
             ip -6 route replace default via "$rgw6" table "$gw_table" \
                 || log_error "[INIT-VPNGW] Warning: could not add IPv6 route for gateway '$name'"
         fi
+        # A table whose gateway route is ever lost answers "unreachable"
+        # instead of handing the lookup on to the main table (the ISP).
+        table_fallback "$gw_table" \
+            || log_error "[INIT-VPNGW] Warning: could not add the fail-closed route to table $gw_table"
         printf '%s %s %s %s\n' "$name" "$gw_table" "$rgw4" "$rgw6" >> "$vpngw_state_dir/gateways"
     done < "$vpngw_state_dir/gateways.tmp"
     rm -f "$vpngw_state_dir/gateways.tmp"
@@ -198,6 +226,10 @@ bypass_note_pool() { # validate one pool name ($1) from context $2; record it
             exit 1
             ;;
     esac
+    if [ "$fw_backend" != "nft" ] && [ "${#1}" -gt "$fw_name_max" ]; then
+        log_error "[INIT-VPNGW] $2: pool name '$1' is longer than $fw_name_max characters (the limit of the iptables firewall backend)"
+        exit 1
+    fi
     case " $bypass_pools_used " in
         *" $1 "*) ;;
         *) bypass_pools_used="$bypass_pools_used $1" ;;
@@ -359,7 +391,13 @@ if [ -n "$bypass_pools_used" ]; then
                 ip -6 rule add fwmark "$m" lookup main priority "$vpn_bypass_rule_prio" \
                     || log_error "[INIT-VPNGW] Warning: could not add the IPv6 bypass policy rule"
                 ;;
-            block) ;;
+            block)
+                # iptables backend: refused in routing (the prohibit table)
+                if [ "$fw_backend" != "nft" ]; then
+                    ip rule add fwmark "$m" lookup "$vpn_block_table" priority "$vpn_bypass_rule_prio"
+                    ip -6 rule add fwmark "$m" lookup "$vpn_block_table" priority "$vpn_bypass_rule_prio" 2>/dev/null || true
+                fi
+                ;;
             *)
                 tline="$(awk -v n="$t" '$1 == n { print; exit }' "$vpngw_state_dir/gateways")"
                 ttbl="$(echo "$tline" | awk '{ print $2 }')"
@@ -367,10 +405,14 @@ if [ -n "$bypass_pools_used" ]; then
                 tg6="$(echo "$tline" | awk '{ print $4 }')"
                 if [ "$tg4" != "block" ]; then
                     ip rule add fwmark "$m" lookup "$ttbl" priority "$vpn_bypass_rule_prio"
+                elif [ "$fw_backend" != "nft" ]; then
+                    ip rule add fwmark "$m" lookup "$vpn_block_table" priority "$vpn_bypass_rule_prio"
                 fi
                 if [ "$tg6" != "block" ]; then
                     ip -6 rule add fwmark "$m" lookup "$ttbl" priority "$vpn_bypass_rule_prio" \
                         || log_error "[INIT-VPNGW] Warning: could not add the IPv6 bypass policy rule for target '$t'"
+                elif [ "$fw_backend" != "nft" ]; then
+                    ip -6 rule add fwmark "$m" lookup "$vpn_block_table" priority "$vpn_bypass_rule_prio" 2>/dev/null || true
                 fi
                 ;;
         esac
@@ -405,6 +447,8 @@ case "$vpn_gateway" in
         fi
         log "[INIT-VPNGW] Routing $vpn_subnet via $sub4 (table $table)"
         ip route replace default via "$sub4" table "$table"
+        table_fallback "$table" \
+            || log_error "[INIT-VPNGW] Warning: could not add the fail-closed route to table $table"
         ip rule show | grep -q "from $vpn_subnet lookup $table" \
             || ip rule add from "$vpn_subnet" lookup "$table" priority "$prio"
         ;;
@@ -424,6 +468,8 @@ case "$vpn_gateway6" in
         log "[INIT-VPNGW] Routing $ipv6_subnet via $sub6 (table $table)"
         ip -6 route replace default via "$sub6" table "$table" \
             || log_error "[INIT-VPNGW] Warning: could not add IPv6 gateway route"
+        table_fallback "$table" \
+            || log_error "[INIT-VPNGW] Warning: could not add the fail-closed route to table $table"
         ip -6 rule show 2>/dev/null | grep -q "from $ipv6_subnet lookup $table" \
             || ip -6 rule add from "$ipv6_subnet" lookup "$table" priority "$prio" \
             || log_error "[INIT-VPNGW] Warning: could not add IPv6 policy rule"
@@ -453,9 +499,27 @@ printf '%s %s\n' "$sub4" "$sub6" > "$vpngw_state_dir/subnet"
 # subnet) by helpers shared with svc-vpngw-gw-resolve, which rebuilds just the
 # chain in place when a DNS-named next-hop is re-resolved to a new address.
 if vpngw_load_killswitch; then
-    log "[INIT-VPNGW] Kill-switch installed (table inet ocserv_gw)"
+    log "[INIT-VPNGW] Kill-switch installed ($(fw_name killswitch))"
 else
-    log_error "[INIT-VPNGW] Warning: kill-switch nft rules failed to load; relying on policy routing only"
+    log_error "[INIT-VPNGW] Warning: kill-switch rules failed to load; relying on policy routing only"
+fi
+# iptables backend: a family the subnet default blocks is refused in routing
+# (the chain OCSERV_BLK marks it, the prohibit table answers), so the client
+# gets an ICMP error at once, as from the nft "reject". At the subnet priority:
+# every per-session rule and every bypass rule is looked at first.
+if [ "$fw_backend" != "nft" ]; then
+    if [ "$sub4" = "block" ]; then
+        ip rule add fwmark "$vpn_block_mark" lookup "$vpn_block_table" priority "$prio" \
+            || log_error "[INIT-VPNGW] Warning: could not add the IPv4 block rule; blocked traffic is dropped without an answer"
+    fi
+    case "$sub6" in
+        -|block)
+            if fw_ipv6; then
+                ip -6 rule add fwmark "$vpn_block_mark" lookup "$vpn_block_table" priority "$prio" 2>/dev/null \
+                    || log_error "[INIT-VPNGW] Warning: could not add the IPv6 block rule; blocked traffic is dropped without an answer"
+            fi
+            ;;
+    esac
 fi
 
 # ---- ocserv connect/disconnect hook ---------------------------------------

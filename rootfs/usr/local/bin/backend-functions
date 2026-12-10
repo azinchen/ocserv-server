@@ -97,6 +97,236 @@ log_error() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') $1" >&2
 }
 
+# ---- Firewall backend ------------------------------------------------------
+# nftables where the kernel has it; iptables-legacy + ipset where it does not
+# (NAS kernels: Synology 4.4 and 5.10 are built without nf_tables). Decided
+# once by init-nat (fw_detect) and kept in $fw_state_dir/backend. Both backends
+# build the same rule set; the iptables one differs where the kernel gives it
+# no choice:
+#   - the kill switch checks the outgoing interface, not the route's next-hop
+#     (no such match in iptables); every gateway table ends in an unreachable
+#     route, so a lost gateway route fails closed in routing on both backends
+#   - blocked traffic is dropped; policy rules into a table that holds only
+#     a "prohibit" route make the kernel answer it with an ICMP error, in
+#     place of the REJECT target
+#   - TTL_SET and IPv6 masquerading are skipped with a warning where the
+#     kernel has no TTL target / no IPv6 nat table; IPv6 that would have
+#     needed the masquerade is dropped instead
+# Names: chains OCSERV_* (per-session counter chains OCA_<address>), ipsets
+# "oc.<name of the nft set>".
+firewall_backend="${FIREWALL_BACKEND:-auto}"
+fw_state_dir="/run/ocserv-fw"
+fw_backend="$(cat "$fw_state_dir/backend" 2>/dev/null || echo nft)"
+# fwmark of forwarded traffic that is blocked for a whole family (iptables
+# backend), and the routing table that refuses whatever is sent to it: one
+# "prohibit" route. The table below the gateway tables, which count upward.
+vpn_block_mark="0xb10c"
+case "$vpn_gateway_table" in
+    ''|*[!0-9]*|0|1) vpn_block_table=252 ;;
+    *) vpn_block_table=$((vpn_gateway_table - 1)) ;;
+esac
+# Metric of the fail-closed route every gateway table ends in. Not 4294967295:
+# on old kernels (4.4) every IPv6 table holds the kernel's own null route at
+# that metric.
+fallback_metric=4294967294
+# ipset names are limited to 31 characters: "oc.users_<pool>_v4"
+fw_name_max=16
+
+# IPv6 masquerading available (always with nft; iptables: the ip6 nat table)
+fw_nat6() { [ "$fw_backend" = "nft" ] || [ "$(cat "$fw_state_dir/nat6" 2>/dev/null)" = "1" ]; }
+# IPv6 rules can be installed (always with nft; iptables: ip6tables works)
+fw_ipv6() { [ "$fw_backend" = "nft" ] || [ "$(cat "$fw_state_dir/ipv6" 2>/dev/null)" = "1" ]; }
+
+ipt() { # $1 = 4|6, rest = iptables arguments
+    _ipt_f="$1"; shift
+    if [ "$_ipt_f" = 4 ]; then iptables-legacy -w 5 "$@"; else ip6tables-legacy -w 5 "$@"; fi
+}
+# Load restore-format text from stdin without touching foreign chains: a
+# ":CHAIN - [0:0]" line creates the chain or empties it, in one transaction
+ipt_restore() { # $1 = 4|6
+    if [ "$1" = 4 ]; then iptables-legacy-restore -w 5 --noflush; else ip6tables-legacy-restore -w 5 --noflush; fi
+}
+ipt_jump() { # $1 = 4|6, $2 = table, $3 = built-in chain, $4 = our chain (appended once)
+    ipt "$1" -t "$2" -C "$3" -j "$4" 2>/dev/null || ipt "$1" -t "$2" -A "$3" -j "$4"
+}
+ipt_jump_first() { # as ipt_jump, but put in front of every other rule
+    ipt "$1" -t "$2" -C "$3" -j "$4" 2>/dev/null || ipt "$1" -t "$2" -I "$3" 1 -j "$4"
+}
+ipt_drop_chain() { # $1 = 4|6, $2 = table, $3 = built-in chain, $4 = our chain
+    while ipt "$1" -t "$2" -D "$3" -j "$4" 2>/dev/null; do :; done
+    ipt "$1" -t "$2" -F "$4" 2>/dev/null || true
+    ipt "$1" -t "$2" -X "$4" 2>/dev/null || true
+    return 0
+}
+ipt_chain_present() { # $1 = 4|6, $2 = table, $3 = built-in chain, $4 = our chain
+    ipt "$1" -t "$2" -C "$3" -j "$4" 2>/dev/null
+}
+# Families the iptables backend handles: 6 only where ip6tables works
+ipt_families() { if fw_ipv6; then echo "4 6"; else echo 4; fi; }
+
+# Create an address set of the iptables backend, or empty it
+ipset_make() { # $1 = set, $2 = inet|inet6
+    ipset -exist create "oc.$1" hash:net family "$2" maxelem 1048576 && ipset flush "oc.$1"
+}
+# The nft table a named set lives in
+fw_set_table() { case "$1" in pool_*|users_*) echo ocserv_bypass ;; *) echo ocserv_gw ;; esac; }
+fw_set_add() { # $1 = set, $2 = address
+    if [ "$fw_backend" = "nft" ]; then
+        nft add element inet "$(fw_set_table "$1")" "$1" "{ $2 }"
+    else
+        ipset -exist add "oc.$1" "$2"
+    fi
+}
+fw_set_del() { # $1 = set, $2 = address; quiet when absent
+    if [ "$fw_backend" = "nft" ]; then
+        nft delete element inet "$(fw_set_table "$1")" "$1" "{ $2 }" 2>/dev/null || true
+    else
+        ipset -exist del "oc.$1" "$2" 2>/dev/null || true
+    fi
+    return 0
+}
+fw_set_has() { # $1 = set, $2 = address
+    if [ "$fw_backend" = "nft" ]; then
+        nft get element inet "$(fw_set_table "$1")" "$1" "{ $2 }" >/dev/null 2>&1
+    else
+        ipset test "oc.$1" "$2" >/dev/null 2>&1
+    fi
+}
+# Number of entries of a set (nft: merged intervals, not source lines)
+fw_set_count() { # $1 = set
+    if [ "$fw_backend" = "nft" ]; then
+        # Strip the "elements = {" framing before counting - every real
+        # element contains a digit or a colon, the framing words do not.
+        nft list set inet "$(fw_set_table "$1")" "$1" 2>/dev/null \
+            | sed -n '/elements = {/,/}/p' | sed 's/.*{//; s/}.*//' | tr ',' '\n' \
+            | grep -c '[0-9:]' || true
+    else
+        _fsc="$(ipset list -t "oc.$1" 2>/dev/null | sed -n 's/^Number of entries: //p')"
+        echo "${_fsc:-0}"
+    fi
+}
+
+# True when a part of the rule set is installed: nat (forwarding + NAT),
+# killswitch, bypass
+fw_present() {
+    if [ "$fw_backend" = "nft" ]; then
+        case "$1" in
+            nat)        nft list table inet ocserv >/dev/null 2>&1 ;;
+            killswitch) nft list table inet ocserv_gw >/dev/null 2>&1 ;;
+            bypass)     nft list table inet ocserv_bypass >/dev/null 2>&1 ;;
+        esac
+        return $?
+    fi
+    case "$1" in
+        nat)        ipt_chain_present 4 filter FORWARD OCSERV_FWD && ipt_chain_present 4 nat POSTROUTING OCSERV_NAT ;;
+        killswitch) ipt_chain_present 4 filter FORWARD OCSERV_GW ;;
+        bypass)     ipt_chain_present 4 mangle PREROUTING OCSERV_BYPASS ;;
+    esac
+}
+
+# How the rule set is named in messages
+fw_name() { # $1 = nat|killswitch|bypass
+    if [ "$fw_backend" = "nft" ]; then
+        case "$1" in nat) echo "table inet ocserv" ;; killswitch) echo "table inet ocserv_gw" ;; *) echo "table inet ocserv_bypass" ;; esac
+    else
+        case "$1" in nat) echo "chains OCSERV_FWD/OCSERV_NAT" ;; killswitch) echo "chain OCSERV_GW" ;; *) echo "chain OCSERV_BYPASS" ;; esac
+    fi
+}
+
+# Decide the backend (init-nat, once per container start). Exits the caller's
+# shell via "sleep infinity" on a host with no usable firewall: a VPN server
+# without its kill switch must not come up.
+fw_detect() {
+    mkdir -p "$fw_state_dir"
+    _fd_nft() {
+        nft add table inet ocserv_probe 2>/dev/null || return 1
+        nft delete table inet ocserv_probe 2>/dev/null
+        return 0
+    }
+    _fd_ipt() { # the three tables and the address sets the rules need
+        iptables-legacy -w 5 -t filter -S FORWARD >/dev/null 2>&1 \
+            && iptables-legacy -w 5 -t nat -S POSTROUTING >/dev/null 2>&1 \
+            && iptables-legacy -w 5 -t mangle -S FORWARD >/dev/null 2>&1 \
+            && ipset -exist create oc.probe hash:net >/dev/null 2>&1 \
+            && ipset destroy oc.probe >/dev/null 2>&1
+    }
+    _fd_mods="ip_tables, iptable_filter, iptable_nat, iptable_mangle, ip_set, ip_set_hash_net, xt_set"
+    case "$firewall_backend" in
+        auto)
+            if _fd_nft; then fw_backend=nft
+            elif _fd_ipt; then fw_backend=iptables
+            else
+                log_error "[INIT-NAT] no usable firewall: the host kernel has neither nftables nor iptables with ipset. On a NAS load the modules on the host first ($_fd_mods)"
+                return 1
+            fi ;;
+        nft)
+            _fd_nft || { log_error "[INIT-NAT] FIREWALL_BACKEND=nft, but nftables does not work on this host"; return 1; }
+            fw_backend=nft ;;
+        iptables)
+            _fd_ipt || { log_error "[INIT-NAT] FIREWALL_BACKEND=iptables, but iptables-legacy with ipset does not work on this host (modules $_fd_mods)"; return 1; }
+            fw_backend=iptables ;;
+        *)
+            log_error "[INIT-NAT] FIREWALL_BACKEND must be auto, nft or iptables (got '$firewall_backend')"
+            return 1 ;;
+    esac
+    echo "$fw_backend" > "$fw_state_dir/backend"
+    echo 1 > "$fw_state_dir/nat6"
+    echo 1 > "$fw_state_dir/ipv6"
+    if [ "$fw_backend" = "nft" ]; then
+        log "[INIT-NAT] Firewall backend: nftables"
+        return 0
+    fi
+    if [ "$firewall_backend" = "iptables" ]; then
+        log "[INIT-NAT] Firewall backend: iptables-legacy with ipset (FIREWALL_BACKEND=iptables)"
+    else
+        log "[INIT-NAT] Firewall backend: iptables-legacy with ipset (kernel $(uname -r) has no nftables)"
+    fi
+    [ -e /proc/sys/net/ipv6/conf/all/forwarding ] || { echo 0 > "$fw_state_dir/ipv6"; echo 0 > "$fw_state_dir/nat6"; return 0; }
+    if ip6tables-legacy -w 5 -t filter -S FORWARD >/dev/null 2>&1 \
+        && ip6tables-legacy -w 5 -t mangle -S FORWARD >/dev/null 2>&1; then
+        if ! ip6tables-legacy -w 5 -t nat -S POSTROUTING >/dev/null 2>&1; then
+            echo 0 > "$fw_state_dir/nat6"
+            # said once, and only to those it concerns
+            [ "$ipv6_nat" = "1" ] && log_error "[INIT-NAT] Warning: the host kernel has no IPv6 NAT table: IPv6 cannot be masqueraded (IPV6_NAT); client IPv6 that would need it is dropped, never sent out un-NATed"
+        fi
+        return 0
+    fi
+    # No ip6tables: nothing could filter forwarded IPv6, so it is not
+    # forwarded at all - by sysctl, or by a rule that prohibits every IPv6
+    # lookup after the local table. Never left unfiltered.
+    echo 0 > "$fw_state_dir/ipv6"
+    echo 0 > "$fw_state_dir/nat6"
+    { echo 0 > /proc/sys/net/ipv6/conf/all/forwarding; } 2>/dev/null || true
+    if [ "$(cat /proc/sys/net/ipv6/conf/all/forwarding 2>/dev/null)" != "0" ]; then
+        ip -6 rule del prohibit priority 1 2>/dev/null || true
+        if ! ip -6 rule add prohibit priority 1 2>/dev/null; then
+            log_error "[INIT-NAT] ip6tables does not work on this host and IPv6 forwarding cannot be switched off for the container; load ip6_tables, ip6table_filter and ip6table_mangle on the host, or start the container with --sysctl net.ipv6.conf.all.forwarding=0"
+            return 1
+        fi
+    fi
+    log_error "[INIT-NAT] Warning: ip6tables does not work on this host (modules ip6_tables, ip6table_filter, ip6table_mangle): client IPv6 is not forwarded"
+    return 0
+}
+
+# Interface a packet to an address leaves through ($1 = -4|-6, $2 = address)
+gw_egress_dev() {
+    ip "$1" route get "$2" 2>/dev/null \
+        | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}'
+}
+
+# The fail-closed end of a gateway's routing table: when the gateway route is
+# gone (its interface was re-attached, a replace failed) the lookup stops here
+# with "unreachable" instead of falling through to the main table.
+table_fallback() { # $1 = table
+    # added, never replaced: "replace" may take the place of another route on old kernels
+    for _tf_f in -4 -6; do
+        ip "$_tf_f" route show table "$1" 2>/dev/null | grep -q "^unreachable default" && continue
+        ip "$_tf_f" route add unreachable default metric "$fallback_metric" table "$1" 2>/dev/null \
+            || { [ "$_tf_f" = "-6" ] || return 1; }
+    done
+    return 0
+}
+
 # Print "key value" lines from a "key=value,key=value" list
 kv_pairs() {
     [ -n "${1:-}" ] || return 0
@@ -355,6 +585,32 @@ bypass_load_pool() {
         rm -f "$_bp_tmp"
         return 1
     fi
+    if [ "$fw_backend" != "nft" ]; then
+        # Fill a set of its own, then swap it in: lookups never see a
+        # half-loaded pool. hash:net cannot hold a /0 - two /1 stand in.
+        if ! {
+            for _bp_f in 4 6; do
+                [ "$_bp_f" = 4 ] && _bp_fam=inet || _bp_fam=inet6
+                printf 'create oc.tmp%s hash:net family %s maxelem 1048576\n' "$_bp_f" "$_bp_fam"
+                printf 'flush oc.tmp%s\n' "$_bp_f"
+            done
+            awk '
+                $1 == "4" && $2 ~ /\/0+$/ { print "add oc.tmp4 0.0.0.0/1"; print "add oc.tmp4 128.0.0.0/1"; next }
+                $1 == "6" && $2 ~ /\/0+$/ { print "add oc.tmp6 ::/1"; print "add oc.tmp6 8000::/1"; next }
+                $1 == "4" || $1 == "6" { print "add oc.tmp" $1 " " $2 }' "$_bp_tmp"
+        } | ipset -exist restore \
+            || ! ipset swap oc.tmp4 "oc.pool_${_bp_name}_v4" \
+            || ! ipset swap oc.tmp6 "oc.pool_${_bp_name}_v6"; then
+            ipset destroy oc.tmp4 2>/dev/null; ipset destroy oc.tmp6 2>/dev/null
+            rm -f "$_bp_tmp"
+            log_error "[BYPASS] Pool '$_bp_name': ipset load failed"
+            return 1
+        fi
+        ipset destroy oc.tmp4 2>/dev/null; ipset destroy oc.tmp6 2>/dev/null
+        rm -f "$_bp_tmp"
+        log "[BYPASS] Pool '$_bp_name': loaded $_bp_n4 IPv4 + $_bp_n6 IPv6 entries"
+        return 0
+    fi
     if ! {
         printf 'flush set inet ocserv_bypass pool_%s_v4\n' "$_bp_name"
         printf 'flush set inet ocserv_bypass pool_%s_v6\n' "$_bp_name"
@@ -389,6 +645,10 @@ bypass_load_pool() {
 # pools with different targets.
 bypass_load_table() {
     _bp_mode="$(cat "$vpngw_state_dir/bypass_mode")"
+    if [ "$fw_backend" != "nft" ]; then
+        ipt_bypass_load_table
+        return $?
+    fi
     _bp_sets=""
     _bp_rules=""
     while read -r _bp_p; do
@@ -420,6 +680,60 @@ table inet ocserv_bypass {$_bp_sets
     }
 }
 EOF
+}
+
+# The iptables form of the marking chain. A packet is marked once: every rule
+# asks for an unmarked packet, which is what makes the first matching pool win.
+ipt_bypass_rules() { # $1 = 4|6
+    if [ "$1" = 4 ]; then _br_net="$vpn_subnet"; else _br_net="$ipv6_subnet"; fi
+    while read -r _bp_p; do
+        [ -n "$_bp_p" ] || continue
+        _bp_mark="$(awk -v p="$_bp_p" '$1 == p { print $3; exit }' \
+            "$vpngw_state_dir/bypass_targets" 2>/dev/null)"
+        [ -n "$_bp_mark" ] || _bp_mark="$((vpn_bypass_mark))"
+        if [ "$_bp_mode" = "user" ]; then
+            printf -- '-A OCSERV_BYPASS -i %s -m mark --mark 0 -m set --match-set oc.users_%s_v%s src -m set --match-set oc.pool_%s_v%s dst -j MARK --set-mark %s\n' \
+                "$vpn_if" "$_bp_p" "$1" "$_bp_p" "$1" "$_bp_mark"
+        else
+            printf -- '-A OCSERV_BYPASS -i %s -m mark --mark 0 -s %s -m set --match-set oc.pool_%s_v%s dst -j MARK --set-mark %s\n' \
+                "$vpn_if" "$_br_net" "$_bp_p" "$1" "$_bp_mark"
+        fi
+    done < "$vpngw_state_dir/bypass_pools"
+}
+
+ipt_bypass_load_table() {
+    while read -r _bp_p; do
+        [ -n "$_bp_p" ] || continue
+        ipset_make "pool_${_bp_p}_v4" inet && ipset_make "pool_${_bp_p}_v6" inet6 || return 1
+        if [ "$_bp_mode" = "user" ]; then
+            ipset_make "users_${_bp_p}_v4" inet && ipset_make "users_${_bp_p}_v6" inet6 || return 1
+        fi
+    done < "$vpngw_state_dir/bypass_pools"
+    for _bp_f in $(ipt_families); do
+        {
+            echo '*mangle'
+            echo ':OCSERV_BYPASS - [0:0]'
+            ipt_bypass_rules "$_bp_f"
+            echo 'COMMIT'
+        } | ipt_restore "$_bp_f" || return 1
+        ipt_jump "$_bp_f" mangle PREROUTING OCSERV_BYPASS || return 1
+    done
+    return 0
+}
+
+# Remove the marking chain and its sets (a previous run's; rebuilt when configured)
+bypass_unload_table() {
+    if [ "$fw_backend" = "nft" ]; then
+        nft delete table inet ocserv_bypass 2>/dev/null || true
+        return 0
+    fi
+    for _bp_f in $(ipt_families); do
+        ipt_drop_chain "$_bp_f" mangle PREROUTING OCSERV_BYPASS
+    done
+    for _bp_s in $(ipset list -n 2>/dev/null | grep -E '^oc\.(pool|users)_'); do
+        ipset destroy "$_bp_s" 2>/dev/null || true
+    done
+    return 0
 }
 
 # Print the bypass pools (space-separated) for a session, resolving the
@@ -496,9 +810,9 @@ bypass_apply_session() {
     shift 2
     for _bp_p in "$@"; do
         [ -n "$_bp_ip4" ] \
-            && { nft add element inet ocserv_bypass "users_${_bp_p}_v4" "{ $_bp_ip4 }" || return 1; }
+            && { fw_set_add "users_${_bp_p}_v4" "$_bp_ip4" || return 1; }
         [ -n "$_bp_ip6" ] \
-            && { nft add element inet ocserv_bypass "users_${_bp_p}_v6" "{ $_bp_ip6 }" || return 1; }
+            && { fw_set_add "users_${_bp_p}_v6" "$_bp_ip6" || return 1; }
     done
     return 0
 }
@@ -536,6 +850,92 @@ acct_sid() { echo "$1" | tr '.' '_'; }
 # that a non-issue in practice.)
 acct_pool_id() { echo "$1" | tr '-' '_'; }
 
+# iptables backend: one chain per session, OCA_<address>, in both families;
+# rule 1 and 2 count the totals (up, down), then one pair per pool in marking
+# order. A rule is found by its position, so the pool order of a session is
+# kept in $vpngw_state_dir/acct_pools/<IPv4>.
+ipt_acct_text() { # $1 = 4|6, $2 = chain, $3 = address, $4... = pools
+    _at_f="$1"; _at_c="$2"; _at_ip="$3"
+    shift 3
+    echo '*filter'
+    echo ":$_at_c - [0:0]"
+    echo "-A $_at_c -s $_at_ip"
+    echo "-A $_at_c -d $_at_ip"
+    for _at_p in "$@"; do
+        echo "-A $_at_c -s $_at_ip -m set --match-set oc.pool_${_at_p}_v$_at_f dst -j RETURN"
+        echo "-A $_at_c -d $_at_ip -m set --match-set oc.pool_${_at_p}_v$_at_f src -j RETURN"
+    done
+    echo 'COMMIT'
+}
+
+ipt_acct_apply() { # $1 = IPv4, $2 = IPv6 (may be empty), $3... = pools in order
+    _aa_ip4="$1"; _aa_ip6="$2"
+    shift 2
+    _aa_c="OCA_$(acct_sid "$_aa_ip4")"
+    for _aa_f in $(ipt_families); do
+        if ! ipt_chain_present "$_aa_f" filter FORWARD OCSERV_ACCT; then
+            printf '*filter\n:OCSERV_ACCT - [0:0]\nCOMMIT\n' | ipt_restore "$_aa_f" || return 1
+            # in front of the kill switch: counted before anything is dropped
+            ipt_jump_first "$_aa_f" filter FORWARD OCSERV_ACCT || return 1
+        fi
+        if [ "$_aa_f" = 4 ]; then _aa_ip="$_aa_ip4"; else _aa_ip="$_aa_ip6"; fi
+        [ -n "$_aa_ip" ] || continue
+        if ! ipt_acct_text "$_aa_f" "$_aa_c" "$_aa_ip" "$@" | ipt_restore "$_aa_f" \
+            || ! ipt "$_aa_f" -t filter -A OCSERV_ACCT -s "$_aa_ip" -j "$_aa_c" \
+            || ! ipt "$_aa_f" -t filter -A OCSERV_ACCT -d "$_aa_ip" -j "$_aa_c"; then
+            [ "$_aa_f" = 4 ] && return 1
+        fi
+    done
+    mkdir -p "$vpngw_state_dir/acct_pools"
+    printf '%s\n' "$*" > "$vpngw_state_dir/acct_pools/$_aa_ip4"
+    return 0
+}
+
+ipt_acct_cleanup() { # $1 = IPv4
+    _ax_c="OCA_$(acct_sid "$1")"
+    for _ax_f in $(ipt_families); do
+        # the address the dispatch rules carry may be one we no longer know
+        ipt "$_ax_f" -t filter -S OCSERV_ACCT 2>/dev/null | grep -- "-j $_ax_c\$" | sed 's/^-A/-D/' \
+            | while read -r _ax_r; do
+                # shellcheck disable=SC2086 # a rule, split into its arguments
+                ipt "$_ax_f" -t filter $_ax_r 2>/dev/null || true
+            done
+        ipt "$_ax_f" -t filter -F "$_ax_c" 2>/dev/null
+        ipt "$_ax_f" -t filter -X "$_ax_c" 2>/dev/null
+    done
+    rm -f "$vpngw_state_dir/acct_pools/$1"
+    return 0
+}
+
+ipt_acct_bytes() { # $1 = IPv4, $2 = up|dn, $3 = pool (optional) -> bytes (empty if absent)
+    _ab_n=1
+    if [ -n "${3:-}" ]; then
+        [ -f "$vpngw_state_dir/acct_pools/$1" ] || return 0
+        _ab_n="$(tr ' ' '\n' < "$vpngw_state_dir/acct_pools/$1" \
+            | awk -v p="$3" '$1 == p { print 2 * NR + 1; exit }')"
+        [ -n "$_ab_n" ] || return 0
+    fi
+    [ "$2" = "dn" ] && _ab_n=$((_ab_n + 1))
+    _ab_c="OCA_$(acct_sid "$1")"
+    for _ab_f in $(ipt_families); do
+        ipt "$_ab_f" -t filter -nvxL "$_ab_c" 2>/dev/null | awk -v n="$_ab_n" 'NR == n + 2 { print $2 }'
+    done | awk '{ s += $1; f = 1 } END { if (f) printf "%.0f\n", s }'
+}
+
+# Bytes a session's counter holds: the totals, or the share of one pool
+#   $1 = IPv4   $2 = up|dn   $3 = pool name (optional)
+acct_bytes() {
+    if [ "$fw_backend" != "nft" ]; then
+        ipt_acct_bytes "$@"
+        return 0
+    fi
+    if [ -n "${3:-}" ]; then
+        acct_counter_bytes "$(acct_table)" "a_$(acct_sid "$1")_$(acct_pool_id "$3")_$2"
+    else
+        acct_counter_bytes "$(acct_table)" "a_$(acct_sid "$1")_$2"
+    fi
+}
+
 acct_ensure_base() { # $1 = table
     nft list chain inet "$1" acct >/dev/null 2>&1 && return 0
     nft -f - <<EOF
@@ -563,7 +963,7 @@ acct_apply_session() {
     shift 2
     [ -n "$_ac_ip4" ] || return 0
     _ac_t="$(acct_table)"
-    acct_ensure_base "$_ac_t" || return 1
+    [ "$fw_backend" != "nft" ] || acct_ensure_base "$_ac_t" || return 1
     _ac_s="$(acct_sid "$_ac_ip4")"
     # A destination can sit in several of the session's pools; routing gives
     # it to the FIRST matching pool (marking-rule order = bypass_pools file
@@ -580,6 +980,10 @@ acct_apply_session() {
         done < "$vpngw_state_dir/bypass_pools"
         # shellcheck disable=SC2086
         set -- $_ac_ordered
+    fi
+    if [ "$fw_backend" != "nft" ]; then
+        ipt_acct_apply "$_ac_ip4" "$_ac_ip6" "$@"
+        return $?
     fi
     _ac_counters=""
     _ac_rules="
@@ -623,6 +1027,10 @@ acct_cleanup_session() {
     _ac_ip4="${1:-}"
     _ac_ip6="${2:-}"
     [ -n "$_ac_ip4" ] || return 0
+    if [ "$fw_backend" != "nft" ]; then
+        ipt_acct_cleanup "$_ac_ip4"
+        return 0
+    fi
     _ac_t="$(acct_table)"
     _ac_s="$(acct_sid "$_ac_ip4")"
     nft delete element inet "$_ac_t" acct_src4 "{ $_ac_ip4 }" 2>/dev/null || true
@@ -666,25 +1074,25 @@ vpngw_cleanup_session() {
         while [ "$_n" -lt 16 ] && ip rule del from "$_ip4" priority "$_prio" 2>/dev/null; do
             _n=$((_n + 1))
         done
-        nft delete element inet ocserv_gw direct_v4 "{ $_ip4 }" 2>/dev/null || true
-        nft delete element inet ocserv_gw v4_block "{ $_ip4 }" 2>/dev/null || true
+        fw_set_del direct_v4 "$_ip4"
+        fw_set_del v4_block "$_ip4"
     fi
     if [ -n "$_ip6" ]; then
         _n=0
         while [ "$_n" -lt 16 ] && ip -6 rule del from "$_ip6" priority "$_prio" 2>/dev/null; do
             _n=$((_n + 1))
         done
-        nft delete element inet ocserv_gw direct_v6 "{ $_ip6 }" 2>/dev/null || true
-        nft delete element inet ocserv_gw v6_block "{ $_ip6 }" 2>/dev/null || true
+        fw_set_del direct_v6 "$_ip6"
+        fw_set_del v6_block "$_ip6"
     fi
     # Remove the address from every gateway's set (harmless if it was never a
     # member, e.g. a family the gateway blocks has no gw_<name>_vN set).
     if [ -f "$vpngw_state_dir/gateways" ]; then
         while read -r _name _ _ _; do
             [ -n "$_ip4" ] \
-                && { nft delete element inet ocserv_gw "gw_${_name}_v4" "{ $_ip4 }" 2>/dev/null || true; }
+                && fw_set_del "gw_${_name}_v4" "$_ip4"
             [ -n "$_ip6" ] \
-                && { nft delete element inet ocserv_gw "gw_${_name}_v6" "{ $_ip6 }" 2>/dev/null || true; }
+                && fw_set_del "gw_${_name}_v6" "$_ip6"
         done < "$vpngw_state_dir/gateways"
     fi
     # Bypass source sets exist only in per-user mode (subnet mode matches the
@@ -694,12 +1102,22 @@ vpngw_cleanup_session() {
         while read -r _name; do
             [ -n "$_name" ] || continue
             [ -n "$_ip4" ] \
-                && { nft delete element inet ocserv_bypass "users_${_name}_v4" "{ $_ip4 }" 2>/dev/null || true; }
+                && fw_set_del "users_${_name}_v4" "$_ip4"
             [ -n "$_ip6" ] \
-                && { nft delete element inet ocserv_bypass "users_${_name}_v6" "{ $_ip6 }" 2>/dev/null || true; }
+                && fw_set_del "users_${_name}_v6" "$_ip6"
         done < "$vpngw_state_dir/bypass_pools"
     fi
     return 0
+}
+
+# Block one family of a session: the kill-switch block set, and on the iptables
+# backend (no REJECT target) a rule into the prohibit table in place of the
+# session's gateway rule, so the client still gets an ICMP error at once.
+fw_block_add() { # $1 = 4|6, $2 = address
+    fw_set_add "v${1}_block" "$2" || return 1
+    [ "$fw_backend" = "nft" ] && return 0
+    if [ "$1" = 4 ]; then ip rule add from "$2" lookup "$vpn_block_table" priority "$vpn_gateway_user_rule_prio"
+    else ip -6 rule add from "$2" lookup "$vpn_block_table" priority "$vpn_gateway_user_rule_prio"; fi
 }
 
 # Install the policy rule + kill-switch entry that steers a session's addresses
@@ -720,10 +1138,10 @@ vpngw_apply_session() {
         # Steer to the main table so the session escapes the subnet-wide
         # VPN_GATEWAY rule and exits via the container's default route.
         ip rule add from "$_ip4" lookup main priority "$_prio" || return 1
-        nft add element inet ocserv_gw direct_v4 "{ $_ip4 }" || return 1
+        fw_set_add direct_v4 "$_ip4" || return 1
         if [ -n "$_ip6" ]; then
             ip -6 rule add from "$_ip6" lookup main priority "$_prio" || return 1
-            nft add element inet ocserv_gw direct_v6 "{ $_ip6 }" || return 1
+            fw_set_add direct_v6 "$_ip6" || return 1
         fi
         log "[VPNGW] User '$_u' ($_ip4${_ip6:+, $_ip6}) exits via default route"
         return 0
@@ -739,18 +1157,18 @@ vpngw_apply_session() {
     # the kill switch rejects it at the forward hook.
     if [ "$_gw4" != "block" ]; then
         ip rule add from "$_ip4" lookup "$_table" priority "$_prio" || return 1
-        nft add element inet ocserv_gw "gw_${_gw}_v4" "{ $_ip4 }" || return 1
+        fw_set_add "gw_${_gw}_v4" "$_ip4" || return 1
     else
-        nft add element inet ocserv_gw v4_block "{ $_ip4 }" || return 1
+        fw_block_add 4 "$_ip4" || return 1
     fi
     # IPv6: same, when the session has an address. "block" covers both an
     # explicitly blocked gateway and a gateway with no IPv6 at all.
     if [ -n "$_ip6" ]; then
         if [ "$_gw6" != "block" ]; then
             ip -6 rule add from "$_ip6" lookup "$_table" priority "$_prio" || return 1
-            nft add element inet ocserv_gw "gw_${_gw}_v6" "{ $_ip6 }" || return 1
+            fw_set_add "gw_${_gw}_v6" "$_ip6" || return 1
         else
-            nft add element inet ocserv_gw v6_block "{ $_ip6 }" || return 1
+            fw_block_add 6 "$_ip6" || return 1
         fi
     fi
     log "[VPNGW] User '$_u' ($_ip4${_ip6:+, $_ip6}) routed via gateway '$_gw' (table $_table; v4=$_gw4 v6=$_gw6)"
@@ -865,8 +1283,146 @@ vpngw_killswitch_rules() {
     esac
 }
 
+# ---- The kill switch on the iptables backend --------------------------------
+# iptables has no next-hop match. A gateway that sits on another interface
+# than the WAN is guarded by interface: its traffic may leave through that
+# interface and never through the WAN. A gateway on the WAN's own network
+# cannot be told from the ISP router in the firewall; there the fail-closed
+# route at the end of every gateway table (table_fallback) is the guard.
+# "RETURN" stands where nft says "accept": the packet goes on to the rules
+# after the kill switch.
+ipt_guard_rules() { # $1 = 4|6, $2 = gateway address, $3... = the match
+    _ig_f="$1"; _ig_gw="$2"
+    shift 2
+    _ig_dev="$(gw_egress_dev "-$_ig_f" "$_ig_gw")"
+    if [ -n "$_ig_dev" ] && [ "$_ig_dev" != "$wan_if" ]; then
+        printf -- '-A OCSERV_GW %s -o %s -j RETURN\n' "$*" "$_ig_dev"
+        printf -- '-A OCSERV_GW %s -o %s -j DROP\n' "$*" "$wan_if"
+    else
+        printf -- '-A OCSERV_GW %s -o %s -j RETURN\n' "$*" "$wan_if"
+    fi
+}
+
+ipt_killswitch_rules() { # $1 = 4|6
+    _sub4="-"; _sub6="-"
+    if [ -f "$vpngw_state_dir/subnet" ]; then
+        read -r _sub4 _sub6 < "$vpngw_state_dir/subnet" || true
+        [ -n "$_sub4" ] || _sub4="-"
+        [ -n "$_sub6" ] || _sub6="-"
+    fi
+    # Destination-bypass marks first, as in the nft rules: a pool match wins
+    # over next-hop guards and blocked families. A "block" mark never gets
+    # here - the prohibit table answers in routing - the DROP is the backstop.
+    if [ -f "$vpngw_state_dir/bypass_targets" ]; then
+        awk '!seen[$3]++ { print $2, $3 }' "$vpngw_state_dir/bypass_targets" \
+        | while read -r _bt _bm; do
+            case "$_bt" in
+                direct) printf -- '-A OCSERV_GW -m mark --mark %s -j RETURN\n' "$_bm" ;;
+                block)  printf -- '-A OCSERV_GW -m mark --mark %s -j DROP\n' "$_bm" ;;
+                *)
+                    _btl="$(awk -v n="$_bt" '$1 == n { print; exit }' \
+                        "$vpngw_state_dir/gateways" 2>/dev/null)"
+                    [ -n "$_btl" ] || continue
+                    if [ "$1" = 4 ]; then _btg="$(echo "$_btl" | awk '{ print $3 }')"
+                    else _btg="$(echo "$_btl" | awk '{ print $4 }')"; fi
+                    if [ "$_btg" != "block" ]; then
+                        ipt_guard_rules "$1" "$_btg" -m mark --mark "$_bm"
+                    else
+                        printf -- '-A OCSERV_GW -m mark --mark %s -j DROP\n' "$_bm"
+                    fi
+                    ;;
+            esac
+        done
+    fi
+    if [ -f "$vpngw_state_dir/gateways" ]; then
+        while read -r _name _tbl _g4 _g6; do
+            [ -n "$_name" ] || continue
+            if [ "$1" = 4 ]; then _kg="$_g4"; else _kg="$_g6"; fi
+            [ "$_kg" != "block" ] \
+                && ipt_guard_rules "$1" "$_kg" -m set --match-set "oc.gw_${_name}_v$1" src
+        done < "$vpngw_state_dir/gateways"
+    fi
+    if [ -f "$vpngw_state_dir/users" ]; then
+        printf -- '-A OCSERV_GW -m set --match-set oc.direct_v%s src -o %s -j RETURN\n' "$1" "$wan_if"
+        printf -- '-A OCSERV_GW -m set --match-set oc.v%s_block src -j DROP\n' "$1"
+    fi
+    if [ "$1" = 4 ]; then
+        case "$_sub4" in
+            -)     : ;;
+            block) printf -- '-A OCSERV_GW -s %s -o %s -j DROP\n' "$vpn_subnet" "$wan_if" ;;
+            *)     [ "$(gw_egress_dev -4 "$_sub4")" = "$wan_if" ] \
+                       || printf -- '-A OCSERV_GW -s %s -o %s -j DROP\n' "$vpn_subnet" "$wan_if" ;;
+        esac
+    else
+        case "$_sub6" in
+            direct)  : ;;
+            -|block) printf -- '-A OCSERV_GW -i %s -j DROP\n' "$vpn_if" ;;
+            *)       [ "$(gw_egress_dev -6 "$_sub6")" = "$wan_if" ] \
+                         || printf -- '-A OCSERV_GW -s %s -o %s -j DROP\n' "$ipv6_subnet" "$wan_if" ;;
+        esac
+    fi
+    return 0
+}
+
+# Traffic of a family the subnet default blocks is marked as it arrives from
+# the tunnel; the rule that sends the mark to the prohibit table (init-vpngw,
+# at the subnet priority - behind every per-session and bypass rule) answers
+# it with an ICMP error, which the DROP above cannot. Only unmarked packets: a
+# pool match wins.
+ipt_block_mark_rules() { # $1 = 4|6
+    _sub4="-"; _sub6="-"
+    [ -f "$vpngw_state_dir/subnet" ] && { read -r _sub4 _sub6 < "$vpngw_state_dir/subnet" || true; }
+    if [ "$1" = 4 ]; then
+        [ "$_sub4" = "block" ] \
+            && printf -- '-A OCSERV_BLK -i %s -s %s ! -d %s -m mark --mark 0 -j MARK --set-mark %s\n' \
+                "$vpn_if" "$vpn_subnet" "$vpn_subnet" "$vpn_block_mark"
+    else
+        case "${_sub6:--}" in
+            -|block) printf -- '-A OCSERV_BLK -i %s -m mark --mark 0 -j MARK --set-mark %s\n' "$vpn_if" "$vpn_block_mark" ;;
+        esac
+    fi
+    return 0
+}
+
+ipt_killswitch_text() { # $1 = 4|6
+    echo '*filter'
+    echo ':OCSERV_GW - [0:0]'
+    ipt_killswitch_rules "$1"
+    echo 'COMMIT'
+    echo '*mangle'
+    echo ':OCSERV_BLK - [0:0]'
+    ipt_block_mark_rules "$1"
+    echo 'COMMIT'
+}
+
+ipt_load_killswitch() {
+    # the sets first: the rules name them
+    if [ -f "$vpngw_state_dir/gateways" ]; then
+        while read -r _name _tbl _g4 _g6; do
+            [ -n "$_name" ] || continue
+            [ "$_g4" != "block" ] && { ipset_make "gw_${_name}_v4" inet || return 1; }
+            [ "$_g6" != "block" ] && { ipset_make "gw_${_name}_v6" inet6 || return 1; }
+        done < "$vpngw_state_dir/gateways"
+    fi
+    if [ -f "$vpngw_state_dir/users" ]; then
+        for _s in direct_v4 v4_block; do ipset_make "$_s" inet || return 1; done
+        for _s in direct_v6 v6_block; do ipset_make "$_s" inet6 || return 1; done
+    fi
+    for _fam in $(ipt_families); do
+        ipt_killswitch_text "$_fam" | ipt_restore "$_fam" || return 1
+        # in front of the forwarding rules (init-nat), behind the counters
+        ipt_jump_first "$_fam" filter FORWARD OCSERV_GW || return 1
+        ipt_jump "$_fam" mangle PREROUTING OCSERV_BLK || return 1
+    done
+    return 0
+}
+
 # Build the whole kill-switch table from scratch (sets + chain). Used at boot.
 vpngw_load_killswitch() {
+    if [ "$fw_backend" != "nft" ]; then
+        ipt_load_killswitch
+        return $?
+    fi
     _sets="$(vpngw_killswitch_sets)"
     _rules="$(vpngw_killswitch_rules)"
     nft delete table inet ocserv_gw 2>/dev/null || true
@@ -885,6 +1441,12 @@ EOF
 # preserving the named sets and thus every live session's membership. Used by
 # the reconciler after a next-hop address changed. Returns nft's exit status.
 vpngw_reload_killswitch() {
+    if [ "$fw_backend" != "nft" ]; then
+        for _fam in $(ipt_families); do
+            ipt_killswitch_text "$_fam" | ipt_restore "$_fam" || return 1
+        done
+        return 0
+    fi
     _rules="$(vpngw_killswitch_rules)"
     nft -f - <<EOF
 flush chain inet ocserv_gw forward
@@ -1041,12 +1603,32 @@ probe_cleanup() {
     while [ "$_pc_n" -lt 8 ] && ip -6 rule del priority "$PROBE_PRIO" 2>/dev/null; do
         _pc_n=$((_pc_n + 1))
     done
-    nft delete table inet "$PROBE_TABLE" 2>/dev/null || true
+    if [ "$fw_backend" = "nft" ]; then
+        nft delete table inet "$PROBE_TABLE" 2>/dev/null || true
+    else
+        for _pc_f in $(ipt_families); do
+            ipt_drop_chain "$_pc_f" mangle OUTPUT "$PROBE_TABLE"
+            { [ "$_pc_f" = 4 ] || fw_nat6; } && ipt_drop_chain "$_pc_f" nat POSTROUTING "$PROBE_TABLE"
+        done
+    fi
     PROBE_ARMED=0
 }
 
 probe_arm() {
     [ "$PROBE_ARMED" = 1 ] && return 0
+    if [ "$fw_backend" != "nft" ]; then
+        # chains named like the nft table; the IPv6 masquerade only with an ip6 nat table
+        for _pa_f in $(ipt_families); do
+            {
+                printf '*mangle\n:%s - [0:0]\nCOMMIT\n' "$PROBE_TABLE"
+                { [ "$_pa_f" = 4 ] || fw_nat6; } && printf '*nat\n:%s - [0:0]\nCOMMIT\n' "$PROBE_TABLE"
+            } | ipt_restore "$_pa_f" || return 1
+            ipt_jump "$_pa_f" mangle OUTPUT "$PROBE_TABLE" || return 1
+            { [ "$_pa_f" = 4 ] || fw_nat6; } && { ipt_jump "$_pa_f" nat POSTROUTING "$PROBE_TABLE" || return 1; }
+        done
+        PROBE_ARMED=1
+        return 0
+    fi
     if nft -f - <<EOF
 table inet $PROBE_TABLE {
     chain output {
@@ -1067,12 +1649,27 @@ EOF
 # Remove the per-probe marking rules; MUST be called after a probe block so a
 # leftover mark rule cannot steer later plain fetches through a gateway table.
 probe_rules_clear() {
+    if [ "$fw_backend" != "nft" ]; then
+        for _pr_f in $(ipt_families); do
+            ipt "$_pr_f" -t mangle -F "$PROBE_TABLE" 2>/dev/null
+            { [ "$_pr_f" = 4 ] || fw_nat6; } && ipt "$_pr_f" -t nat -F "$PROBE_TABLE" 2>/dev/null
+        done
+        return 0
+    fi
     nft flush chain inet "$PROBE_TABLE" output 2>/dev/null
     nft flush chain inet "$PROBE_TABLE" postrouting 2>/dev/null
 }
 
 probe_set_mark() { # $1 = family 4|6, $2 = mark: mark+masquerade probe traffic only
     probe_rules_clear
+    if [ "$fw_backend" != "nft" ]; then
+        if [ "$1" = 4 ]; then _pm_d="$PROBE_TEST4"; else _pm_d="$PROBE_TEST6"; fw_ipv6 || return 1; fi
+        ipt "$1" -t mangle -A "$PROBE_TABLE" -d "$_pm_d" -p tcp --dport 443 -j MARK --set-mark "$2" || return 1
+        if [ "$1" = 4 ] || fw_nat6; then
+            ipt "$1" -t nat -A "$PROBE_TABLE" -d "$_pm_d" -m mark --mark "$2" -j MASQUERADE || return 1
+        fi
+        return 0
+    fi
     if [ "$1" = 4 ]; then
         nft add rule inet "$PROBE_TABLE" output ip daddr "$PROBE_TEST4" tcp dport 443 meta mark set "$2" \
             && nft add rule inet "$PROBE_TABLE" postrouting ip daddr "$PROBE_TEST4" meta mark "$2" masquerade
