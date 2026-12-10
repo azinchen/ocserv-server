@@ -12,7 +12,7 @@
 [![Docker image size][dockerhub-size]][dockerhub-link]<br>
 [![Multi-arch][multiarch-badge]][dockerhub-link]
 
-OpenConnect VPN server ([ocserv](https://ocserv.gitlab.io/www/)) in a small self-configuring Docker container: it builds ocserv from source on Alpine, sets up NAT/forwarding automatically with nftables, and can disguise itself as an ordinary HTTPS website.
+OpenConnect VPN server ([ocserv](https://ocserv.gitlab.io/www/)) in a small self-configuring Docker container: it builds ocserv from source on Alpine, sets up NAT/forwarding automatically (nftables, or iptables on kernels without it), and can disguise itself as an ordinary HTTPS website.
 
 > **Chaining through a commercial VPN?** The companion images [**azinchen/nordvpn**](https://github.com/azinchen/nordvpn) (OpenVPN) and [**azinchen/nordvpn-wg**](https://github.com/azinchen/nordvpn-wg) (WireGuard) plug straight into this server's gateway mode — your clients connect to your OpenConnect server and exit with NordVPN's IP.
 >
@@ -33,6 +33,7 @@ OpenConnect VPN server ([ocserv](https://ocserv.gitlab.io/www/)) in a small self
 - **📊 Session accounting** — per-session times and traffic split per gateway and bypass pool ([details][wiki-sessions])
 - **🩺 Opt-in health monitor** — `HEALTHCHECK` for liveness, routing integrity and egress probes ([details][wiki-health])
 - **📵 IPv6 without leaks** — optional NAT66; dropped fail-closed when an upstream has no IPv6 ([details][wiki-ipv6])
+- **💾 Runs on NAS kernels** — falls back to iptables-legacy + ipset where there is no nftables ([details][wiki-nas])
 - **📦 Multi-arch, from source** — amd64 / arm64, ocserv built from source, supervised by s6-overlay
 
 > **📖 [Full documentation on the Wiki][wiki-home]** — setup guides, ready-to-use configurations, feature guides, troubleshooting, FAQ, and architecture.
@@ -244,6 +245,7 @@ MIT — see [LICENSE](LICENSE).
 [wiki-health]: https://github.com/azinchen/ocserv-server/wiki/Health-Monitor
 [wiki-sessions]: https://github.com/azinchen/ocserv-server/wiki/Session-Accounting
 [wiki-clients]: https://github.com/azinchen/ocserv-server/wiki/Clients-and-Devices
+[wiki-nas]: https://github.com/azinchen/ocserv-server/wiki/NAS
 [wiki-troubleshoot]: https://github.com/azinchen/ocserv-server/wiki/Troubleshooting
 [wiki-faq]: https://github.com/azinchen/ocserv-server/wiki/FAQ
 

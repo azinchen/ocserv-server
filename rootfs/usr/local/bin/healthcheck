@@ -54,13 +54,13 @@ occtl show status >/dev/null 2>&1 || fail "occtl not responding (sec-mod wedged?
 
 # ---- Tier 2: routing integrity ------------------------------------------------
 
-nft list table inet ocserv >/dev/null 2>&1 || fail "NAT table (inet ocserv) missing"
+fw_present nat || fail "NAT rules ($(fw_name nat)) missing"
 if [ -d "$vpngw_state_dir" ]; then
-    nft list table inet ocserv_gw >/dev/null 2>&1 \
-        || fail "gateway mode active but kill-switch table (inet ocserv_gw) missing"
+    fw_present killswitch \
+        || fail "gateway mode active but the kill switch ($(fw_name killswitch)) is missing"
     if [ -f "$vpngw_state_dir/bypass_pools" ]; then
-        nft list table inet ocserv_bypass >/dev/null 2>&1 \
-            || fail "destination bypass configured but its table (inet ocserv_bypass) missing"
+        fw_present bypass \
+            || fail "destination bypass configured but its rules ($(fw_name bypass)) are missing"
     fi
 fi
 

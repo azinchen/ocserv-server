@@ -7,6 +7,12 @@ set -eu
 
 log "[INIT-NAT] Initializing NAT and forwarding settings"
 
+# nftables, or iptables-legacy with ipset on a kernel without it (NAS units).
+# Every later script reads the choice from the state file.
+if ! fw_detect; then
+    sleep infinity
+fi
+
 # Enable forwarding - check first, then try to set if needed
 ipv4_forward=$(cat /proc/sys/net/ipv4/ip_forward)
 if [ "$ipv4_forward" != "1" ]; then
@@ -132,6 +138,47 @@ done
 # Apply the ruleset in a dedicated table. Deleting it first keeps this idempotent
 # across service restarts. Forwarding rules in the inet family cover IPv4 and IPv6.
 log "[INIT-NAT] Setting up forwarding rules"
+if [ "$fw_backend" != "nft" ]; then
+    # The same rules as chains of the filter and nat tables, per family.
+    # IPv6 that IPV6_NAT was to masquerade is dropped where the kernel has no
+    # IPv6 nat table - never sent out with the client's own address.
+    ipt_nat_text() { # $1 = 4|6
+        echo '*filter'
+        echo ':OCSERV_FWD - [0:0]'
+        if [ "$1" = 6 ] && [ "$ipv6_nat" = "1" ] && ! fw_nat6; then
+            for dev in $wan_if $gw_ifs6; do
+                echo "-A OCSERV_FWD -s $ipv6_subnet -o $dev -j DROP"
+            done
+        fi
+        for dev in $wan_if $gw_fwd_seen; do
+            echo "-A OCSERV_FWD -i $vpn_if -o $dev -j ACCEPT"
+            echo "-A OCSERV_FWD -i $dev -o $vpn_if -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+        done
+        echo 'COMMIT'
+        if [ "$1" = 4 ]; then
+            echo '*nat'
+            echo ':OCSERV_NAT - [0:0]'
+            for dev in $wan_if $gw_ifs4; do
+                echo "-A OCSERV_NAT -s $vpn_subnet -o $dev -j MASQUERADE"
+            done
+            echo 'COMMIT'
+        elif [ "$ipv6_nat" = "1" ] && fw_nat6; then
+            echo '*nat'
+            echo ':OCSERV_NAT - [0:0]'
+            for dev in $wan_if $gw_ifs6; do
+                echo "-A OCSERV_NAT -s $ipv6_subnet -o $dev -j MASQUERADE"
+            done
+            echo 'COMMIT'
+        fi
+    }
+    for fam in $(ipt_families); do
+        ipt_nat_text "$fam" | ipt_restore "$fam"
+        ipt_jump "$fam" filter FORWARD OCSERV_FWD
+        if [ "$fam" = 4 ] || { [ "$ipv6_nat" = "1" ] && fw_nat6; }; then
+            ipt_jump "$fam" nat POSTROUTING OCSERV_NAT
+        fi
+    done
+else
 nft delete table inet ocserv 2>/dev/null || true
 nft -f - <<EOF
 table inet ocserv {
@@ -146,6 +193,7 @@ table inet ocserv {
     }
 }
 EOF
+fi
 
 # Clamp the client TCP (CSTP) MSS. ocserv terminates the client's TLS/TCP
 # connection locally, so on any path whose real MTU is below the local
@@ -195,6 +243,39 @@ if [ -n "$tcp_mss" ]; then
 else
     log "[INIT-NAT] Clamping client TCP MSS to the interface MTU on $mss_devs"
 fi
+if [ "$fw_backend" != "nft" ]; then
+    # iptables: the TCPMSS target only ever lowers the option, which is the
+    # nft rule's "size > n" (no tcpmss match needed - a NAS kernel has none)
+    ipt_mss_text() { # $1 = 4|6
+        echo '*mangle'
+        echo ':OCSERV_MSS_POST - [0:0]'
+        echo ':OCSERV_MSS_PRE - [0:0]'
+        for dev in $mss_devs; do
+            if [ -n "$tcp_mss" ]; then
+                _m="$tcp_mss"
+            else
+                _mtu="$(cat "/sys/class/net/$dev/mtu" 2>/dev/null)" || _mtu=""
+                if [ -z "$_mtu" ]; then
+                    [ "$1" = 4 ] && log_error "[INIT-NAT] Warning: cannot read MTU of $dev; not clamping MSS on it"
+                    continue
+                fi
+                if [ "$1" = 4 ]; then _m=$((_mtu - 40)); else _m=$((_mtu - 60)); fi
+            fi
+            echo "-A OCSERV_MSS_POST -o $dev -p tcp --tcp-flags SYN SYN -j TCPMSS --set-mss $_m"
+            echo "-A OCSERV_MSS_PRE -i $dev -p tcp --tcp-flags SYN SYN -j TCPMSS --set-mss $_m"
+        done
+        echo 'COMMIT'
+    }
+    for fam in $(ipt_families); do
+        if ipt_mss_text "$fam" | ipt_restore "$fam" \
+            && ipt_jump "$fam" mangle POSTROUTING OCSERV_MSS_POST \
+            && ipt_jump "$fam" mangle PREROUTING OCSERV_MSS_PRE; then
+            :
+        else
+            log_error "[INIT-NAT] Warning: MSS clamp rules failed to load (IPv$fam)"
+        fi
+    done
+else
 mss_out="$(mss_rules oifname)"
 mss_in="$(mss_rules iifname)"
 nft delete table inet ocserv_mss 2>/dev/null || true
@@ -210,6 +291,7 @@ $(printf '%s' "$mss_in" | awk 'NF { print "        " $0 }')
     }
 }
 EOF
+fi
 
 # TTL / hop-limit normalization (TTL_SET). Rewrite the TTL and hop-limit of
 # forwarded client traffic as it leaves via WAN_IF or any gateway-egress
@@ -246,13 +328,37 @@ if [ -n "$ttl_set" ]; then
     for dev in $mss_devs; do
         ttl_rules4="$ttl_rules4
         iifname \"$vpn_ifname\" oifname \"$dev\" ip ttl set $ttl_set"
-        if [ "$ipv6_forward" = "1" ]; then
+        if [ "$ipv6_forward" = "1" ] && fw_ipv6; then
             ttl_rules6="$ttl_rules6
         iifname \"$vpn_ifname\" oifname \"$dev\" ip6 hoplimit set $ttl_set"
         fi
     done
+    # iptables: the mangle FORWARD chain (legacy iptables takes no input
+    # interface in POSTROUTING); the kernel has already taken its one off the
+    # TTL there too. $1 = 4|6; fails when the kernel has no TTL / HL target.
+    load_ttl_chain() {
+        if [ "$1" = 4 ]; then _t="TTL --ttl-set $ttl_set"; else _t="HL --hl-set $ttl_set"; fi
+        {
+            echo '*mangle'
+            echo ':OCSERV_TTL - [0:0]'
+            for dev in $mss_devs; do
+                echo "-A OCSERV_TTL -i $vpn_if -o $dev -j $_t"
+            done
+            echo 'COMMIT'
+        } | ipt_restore "$1" 2>/dev/null && ipt_jump "$1" mangle FORWARD OCSERV_TTL
+    }
     # Load the table with the given rules; fails when the kernel refuses them
     load_ttl_table() {
+        if [ "$fw_backend" != "nft" ]; then
+            ipt_drop_chain 4 mangle FORWARD OCSERV_TTL
+            fw_ipv6 && ipt_drop_chain 6 mangle FORWARD OCSERV_TTL
+            load_ttl_chain 4 || return 1
+            if [ "$1" != "$ttl_rules4" ]; then
+                # with the IPv6 rules: both or nothing, as one nft transaction is
+                load_ttl_chain 6 || { ipt_drop_chain 4 mangle FORWARD OCSERV_TTL; return 1; }
+            fi
+            return 0
+        fi
         nft delete table inet ocserv_ttl 2>/dev/null || true
         nft -f - 2>/dev/null <<EOF
 table inet ocserv_ttl {
@@ -271,7 +377,7 @@ EOF
     elif [ -n "$ttl_rules6" ] && load_ttl_table "$ttl_rules4"; then
         log_error "[INIT-NAT] Warning: TTL_SET=$ttl_set: the host kernel refused the IPv6 hop-limit rule - setting the IPv4 TTL only, on egress via $mss_devs"
     else
-        nft delete table inet ocserv_ttl 2>/dev/null || true
+        [ "$fw_backend" != "nft" ] || nft delete table inet ocserv_ttl 2>/dev/null || true
         log_error "[INIT-NAT] Warning: TTL_SET=$ttl_set is not available: the host kernel refused the TTL rule - continuing without it"
     fi
 fi

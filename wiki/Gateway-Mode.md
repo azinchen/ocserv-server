@@ -67,6 +67,13 @@ What happens when the upstream is unavailable:
 
 In every case clients lose internet rather than leaking out the host's real IP.
 
+### On the iptables backend
+
+On a host kernel without nftables (see [[NAS]]) the kill switch is built from iptables-legacy rules and ipsets, and two things work differently because that kernel leaves no choice:
+
+- **No next-hop match.** A gateway on **another interface** than the WAN (a bridge to a sidecar, while the WAN is a macvlan) is guarded by interface: its users' traffic may leave through that interface and never through the WAN. A gateway on the **WAN's own network** cannot be told from the ISP router in the firewall. There the guard is in routing: every gateway's routing table ends in an `unreachable` route, and every session's rule is followed by a second rule into the `prohibit` table below. A gateway route or a session rule that is lost stops the traffic instead of handing it to the main table. With reverse-path filtering on (`rp_filter`), that state also stops the session's bypass-pool traffic until the route or rule is back.
+- **No REJECT target.** Blocked traffic is sent to a routing table that holds one `prohibit` route (table `VPN_GATEWAY_TABLE` − 1, `99` by default). The client gets the same ICMP "administratively prohibited" answer.
+
 ## IPv6
 
 - **Upstream is IPv4-only** (the NordVPN container is, by default): leave `VPN_GATEWAY6` unset (or set it to `block`). Forwarded client IPv6 is **rejected** (ICMPv6 admin-prohibited) so it can't bypass the IPv4 policy rule, and clients fall back to IPv4 fast.

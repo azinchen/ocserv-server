@@ -216,7 +216,6 @@ json_pools() {
 }
 
 NOW="$(date +%s)"
-ACCT_T="$(acct_table)"
 HIST="$(acct_history_file)"
 
 ACCT_ACTIVE=1
@@ -236,15 +235,13 @@ if [ "$ACCT_ACTIVE" = 1 ] && [ -d "$vpngw_state_dir/sessions" ]; then
         s_conn="-"; s_client="-"; s_dev="-"
         [ -f "$vpngw_state_dir/acct/$s_ip4" ] \
             && read -r s_conn s_client s_dev < "$vpngw_state_dir/acct/$s_ip4"
-        s_sid="$(acct_sid "$s_ip4")"
-        s_up="$(acct_counter_bytes "$ACCT_T" "a_${s_sid}_up")"
-        s_dn="$(acct_counter_bytes "$ACCT_T" "a_${s_sid}_dn")"
+        s_up="$(acct_bytes "$s_ip4" up)"
+        s_dn="$(acct_bytes "$s_ip4" dn)"
         s_pools="-"
         if [ "$s_bp" != "-" ]; then
             for s_p in $(printf '%s' "$s_bp" | tr '+' ' '); do
-                s_pi="$(acct_pool_id "$s_p")"
-                s_pu="$(acct_counter_bytes "$ACCT_T" "a_${s_sid}_${s_pi}_up")"
-                s_pd="$(acct_counter_bytes "$ACCT_T" "a_${s_sid}_${s_pi}_dn")"
+                s_pu="$(acct_bytes "$s_ip4" up "$s_p")"
+                s_pd="$(acct_bytes "$s_ip4" dn "$s_p")"
                 [ -n "$s_pu$s_pd" ] || continue
                 [ "$s_pools" = "-" ] && s_pools=""
                 s_pools="${s_pools:+$s_pools,}$s_p=${s_pu:-0}:${s_pd:-0}"
@@ -270,9 +267,8 @@ session_rate() { # $1 = ip4 -> "up_bps dn_bps" (empty when not sampled)
     [ "$RATE_DT" -gt 0 ] || return 0
     _sr_snap="$(awk -v ip="$1" '$1 == ip { print $2, $3; exit }' "$RATE_SNAP" 2>/dev/null)"
     [ -n "$_sr_snap" ] || return 0
-    _sr_sid="$(acct_sid "$1")"
-    _sr_up="$(acct_counter_bytes "$ACCT_T" "a_${_sr_sid}_up")"
-    _sr_dn="$(acct_counter_bytes "$ACCT_T" "a_${_sr_sid}_dn")"
+    _sr_up="$(acct_bytes "$1" up)"
+    _sr_dn="$(acct_bytes "$1" dn)"
     [ -n "$_sr_up" ] || return 0
     echo "$(( (_sr_up - ${_sr_snap%% *}) / RATE_DT )) $(( (_sr_dn - ${_sr_snap##* }) / RATE_DT ))"
 }
