@@ -63,7 +63,7 @@ What happens when the upstream is unavailable:
 |---|---|
 | Upstream tunnel **down** (container up) | Forwarded client packets have no `tun0` to exit on the upstream; the upstream's `FORWARD` policy `DROP` blocks them. **No leak.** |
 | Upstream container **stopped/absent** | The gateway IP doesn't answer ARP; the policy-routed packets are dropped at ocserv. **No leak.** |
-| Policy route somehow **missing** | The gateway's routing table ends in an `unreachable` route, so the lookup stops there; the next-hop guard above drops whatever would still fall through to the host. **No leak.** |
+| Policy route somehow **missing** | The next-hop guard above drops client traffic instead of letting it fall through to the host. **No leak.** |
 
 In every case clients lose internet rather than leaking out the host's real IP.
 
@@ -71,7 +71,7 @@ In every case clients lose internet rather than leaking out the host's real IP.
 
 On a host kernel without nftables (see [[NAS]]) the kill switch is built from iptables-legacy rules and ipsets, and two things work differently because that kernel leaves no choice:
 
-- **No next-hop match.** A gateway on **another interface** than the WAN (a bridge to a sidecar, while the WAN is a macvlan) is guarded by interface: its users' traffic may leave through that interface and never through the WAN. A gateway on the **WAN's own network** cannot be told from the ISP router in the firewall. There the guard is in routing: every gateway's routing table ends in an `unreachable` route, so a gateway route that is lost stops the traffic instead of handing it to the main table. (That route is there on the nftables backend as well.)
+- **No next-hop match.** A gateway on **another interface** than the WAN (a bridge to a sidecar, while the WAN is a macvlan) is guarded by interface: its users' traffic may leave through that interface and never through the WAN. A gateway on the **WAN's own network** cannot be told from the ISP router in the firewall. There the guard is in routing: every gateway's routing table ends in an `unreachable` route, and every session's rule is followed by a second rule into the `prohibit` table below. A gateway route or a session rule that is lost stops the traffic instead of handing it to the main table. With reverse-path filtering on (`rp_filter`), that state also stops the session's bypass-pool traffic until the route or rule is back.
 - **No REJECT target.** Blocked traffic is sent to a routing table that holds one `prohibit` route (table `VPN_GATEWAY_TABLE` − 1, `99` by default). The client gets the same ICMP "administratively prohibited" answer.
 
 ## IPv6

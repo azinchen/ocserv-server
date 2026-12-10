@@ -314,10 +314,14 @@ gw_egress_dev() {
         | awk '{for (i = 1; i < NF; i++) if ($i == "dev") {print $(i + 1); exit}}'
 }
 
-# The fail-closed end of a gateway's routing table: when the gateway route is
-# gone (its interface was re-attached, a replace failed) the lookup stops here
-# with "unreachable" instead of falling through to the main table.
+# The fail-closed end of a gateway's routing table, iptables backend only: when
+# the gateway route is gone (its interface was re-attached, a replace failed)
+# the lookup stops here with "unreachable" instead of falling through to the
+# main table. nftables drops that traffic by next hop and keeps the table as
+# it always was (an unreachable route also fails the reverse-path check for a
+# session's bypass traffic).
 table_fallback() { # $1 = table
+    [ "$fw_backend" = "nft" ] && return 0
     # added, never replaced: "replace" may take the place of another route on old kernels
     for _tf_f in -4 -6; do
         ip "$_tf_f" route show table "$1" 2>/dev/null | grep -q "^unreachable default" && continue
@@ -1074,6 +1078,7 @@ vpngw_cleanup_session() {
         while [ "$_n" -lt 16 ] && ip rule del from "$_ip4" priority "$_prio" 2>/dev/null; do
             _n=$((_n + 1))
         done
+        ip rule del from "$_ip4" priority "$((_prio + 1))" 2>/dev/null || true
         fw_set_del direct_v4 "$_ip4"
         fw_set_del v4_block "$_ip4"
     fi
@@ -1082,6 +1087,7 @@ vpngw_cleanup_session() {
         while [ "$_n" -lt 16 ] && ip -6 rule del from "$_ip6" priority "$_prio" 2>/dev/null; do
             _n=$((_n + 1))
         done
+        ip -6 rule del from "$_ip6" priority "$((_prio + 1))" 2>/dev/null || true
         fw_set_del direct_v6 "$_ip6"
         fw_set_del v6_block "$_ip6"
     fi
@@ -1118,6 +1124,17 @@ fw_block_add() { # $1 = 4|6, $2 = address
     [ "$fw_backend" = "nft" ] && return 0
     if [ "$1" = 4 ]; then ip rule add from "$2" lookup "$vpn_block_table" priority "$vpn_gateway_user_rule_prio"
     else ip -6 rule add from "$2" lookup "$vpn_block_table" priority "$vpn_gateway_user_rule_prio"; fi
+}
+
+# iptables backend only: a second rule right behind a session's gateway rule,
+# into the prohibit table. The gateway table ends in an unreachable route, so
+# this rule is never reached while the gateway rule exists. If that rule is
+# lost, the session is refused here and cannot fall through to the default
+# route. nftables needs none: its guard checks the next hop itself.
+fw_backstop_add() { # $1 = 4|6, $2 = address
+    [ "$fw_backend" = "nft" ] && return 0
+    if [ "$1" = 4 ]; then ip rule add from "$2" lookup "$vpn_block_table" priority "$((vpn_gateway_user_rule_prio + 1))"
+    else ip -6 rule add from "$2" lookup "$vpn_block_table" priority "$((vpn_gateway_user_rule_prio + 1))"; fi
 }
 
 # Install the policy rule + kill-switch entry that steers a session's addresses
@@ -1157,6 +1174,7 @@ vpngw_apply_session() {
     # the kill switch rejects it at the forward hook.
     if [ "$_gw4" != "block" ]; then
         ip rule add from "$_ip4" lookup "$_table" priority "$_prio" || return 1
+        fw_backstop_add 4 "$_ip4" || return 1
         fw_set_add "gw_${_gw}_v4" "$_ip4" || return 1
     else
         fw_block_add 4 "$_ip4" || return 1
@@ -1166,6 +1184,7 @@ vpngw_apply_session() {
     if [ -n "$_ip6" ]; then
         if [ "$_gw6" != "block" ]; then
             ip -6 rule add from "$_ip6" lookup "$_table" priority "$_prio" || return 1
+            fw_backstop_add 6 "$_ip6" || return 1
             fw_set_add "gw_${_gw}_v6" "$_ip6" || return 1
         else
             fw_block_add 6 "$_ip6" || return 1
