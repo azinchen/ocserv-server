@@ -53,6 +53,15 @@ n=0
 while [ "$n" -lt 4 ] && ip -6 rule del fwmark "$vpn_block_mark" 2>/dev/null; do
     n=$((n + 1))
 done
+# ... and its refusing rules behind the subnet's gateway rules (rebuilt below)
+n=0
+while [ "$n" -lt 4 ] && ip rule del from "$vpn_subnet" lookup "$vpn_block_table" 2>/dev/null; do
+    n=$((n + 1))
+done
+n=0
+while [ "$n" -lt 4 ] && ip -6 rule del from "$ipv6_subnet" lookup "$vpn_block_table" 2>/dev/null; do
+    n=$((n + 1))
+done
 n=0
 while [ "$n" -lt 32 ] && ip rule del priority "$vpn_bypass_rule_prio" 2>/dev/null; do
     n=$((n + 1))
@@ -451,6 +460,8 @@ case "$vpn_gateway" in
             || log_error "[INIT-VPNGW] Warning: could not add the fail-closed route to table $table"
         ip rule show | grep -q "from $vpn_subnet lookup $table" \
             || ip rule add from "$vpn_subnet" lookup "$table" priority "$prio"
+        fw_backstop_add 4 "$vpn_subnet" "$prio" \
+            || log_error "[INIT-VPNGW] Warning: could not add the fail-closed rule behind the subnet's policy rule"
         ;;
 esac
 sub6="-"
@@ -473,6 +484,8 @@ case "$vpn_gateway6" in
         ip -6 rule show 2>/dev/null | grep -q "from $ipv6_subnet lookup $table" \
             || ip -6 rule add from "$ipv6_subnet" lookup "$table" priority "$prio" \
             || log_error "[INIT-VPNGW] Warning: could not add IPv6 policy rule"
+        fw_backstop_add 6 "$ipv6_subnet" "$prio" \
+            || log_error "[INIT-VPNGW] Warning: could not add the fail-closed rule behind the subnet's IPv6 policy rule"
         ;;
 esac
 printf '%s %s\n' "$sub4" "$sub6" > "$vpngw_state_dir/subnet"
