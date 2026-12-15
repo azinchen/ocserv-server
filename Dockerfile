@@ -24,7 +24,7 @@ RUN set -eux && \
         lz4-dev=1.10.0-r1 \
         protobuf-c-dev=1.5.2-r4 \
         linux-headers=7.2.1-r0 \
-        curl=8.23.0-r0 \
+        curl=8.24.0-r0 \
         tar=1.35-r5 \
         xz=5.8.5-r0 \
         && \
