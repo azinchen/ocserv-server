@@ -1016,7 +1016,9 @@ vpngw_reconcile_gateways() {
 # Each consumer sets its OWN table/mark/prio triple before probe_arm so two
 # probers never collide (network-diagnostic: ocserv_diag/0xd1a6/790,
 # healthcheck: ocserv_health/0xd1a7/791) and must call probe_cleanup on exit
-# (trap). Docker serializes health probes; the diagnostic is run manually.
+# (trap). Two runs of the SAME consumer would share its triple (Docker's
+# health check and a `docker exec ... healthcheck`, or two diagnostics):
+# probe_lock lets one of them probe at a time.
 PROBE_TABLE="${PROBE_TABLE:-ocserv_diag}"
 PROBE_MARK="${PROBE_MARK:-0xd1a6}"
 PROBE_PRIO="${PROBE_PRIO:-790}"
@@ -1026,6 +1028,8 @@ PROBE_TRACE4="https://1.1.1.1/cdn-cgi/trace"
 PROBE_TRACE6="https://[2606:4700:4700::1111]/cdn-cgi/trace"
 PROBE_WGET_TIMEOUT="${PROBE_WGET_TIMEOUT:-8}"
 PROBE_ARMED=0
+PROBE_LOCK_WAIT="${PROBE_LOCK_WAIT:-10}"
+PROBE_LOCKED=0
 
 fetch_url() { # $1 = url; prints the body (busybox wget, no cert verification)
     wget -q -T "$PROBE_WGET_TIMEOUT" -O - "$1" 2>/dev/null
@@ -1045,8 +1049,25 @@ probe_cleanup() {
     PROBE_ARMED=0
 }
 
+# One run per consumer at a time. The run that finishes first would remove
+# the rules under the other's request, which then leaves by the main table.
+# The lock is held until the process ends; a later run waits
+# PROBE_LOCK_WAIT seconds for it.
+probe_lock() {
+    [ "$PROBE_LOCKED" = 1 ] && return 0
+    exec 8>"/run/probe-$PROBE_TABLE.lock"
+    _pl_n=0
+    until flock -n 8; do
+        _pl_n=$((_pl_n + 1))
+        [ "$_pl_n" -le $((PROBE_LOCK_WAIT * 5)) ] || { exec 8>&-; return 1; }
+        sleep 0.2
+    done
+    PROBE_LOCKED=1
+}
+
 probe_arm() {
     [ "$PROBE_ARMED" = 1 ] && return 0
+    probe_lock || return 1
     if nft -f - <<EOF
 table inet $PROBE_TABLE {
     chain output {

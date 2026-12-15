@@ -57,6 +57,8 @@ healthcheck:
 
 The health probe is the cheap, automated, binary answer; [`network-diagnostic`](Troubleshooting#first-moves) is the deep manual analysis. They share the same probe machinery but use **separate nft tables, fwmarks and rule priorities** (`ocserv_health`/`0xd1a7`/791 vs `ocserv_diag`/`0xd1a6`/790), so running the diagnostic while a health probe fires can never interfere. When the container goes unhealthy, `docker inspect` gives you the failing check, and `network-diagnostic` gives you the full picture.
 
+Only one health check probes gateways at a time. A second run, for example `docker exec <container> healthcheck` while Docker's own check is under way, waits up to 10 seconds for the first to finish and then reports `unhealthy: another health check is still probing`. The same holds for two `network-diagnostic` runs.
+
 ---
 
 Next: **[[Troubleshooting]]** · **[[Gateway Mode]]**
