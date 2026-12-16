@@ -39,7 +39,6 @@ docker pull ghcr.io/azinchen/ocserv-server:dev
 
 ## Dependency & version maintenance
 
-- **Patches to ocserv** live in `patches/` and are applied during the build; each says at its top what it fixes. A patch that no longer applies to a new ocserv version stops the build: adapt it, or remove it when that version contains the fix.
 - **Base image, apk package versions, and the ocserv version** are bumped by a custom maintenance workflow (`maintenance-updates.yml`) which opens `bot/update-*` branches.
 - **GitHub Actions** are kept current by Dependabot (scoped to `github-actions` only — Docker/base-image updates are handled by the maintenance workflow, not Dependabot).
 
