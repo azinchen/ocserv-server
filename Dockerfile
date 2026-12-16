@@ -1,4 +1,4 @@
-ARG ALPINE_VERSION=3.25.0
+ARG ALPINE_VERSION=3.25.1
 
 ############################
 # 1) Build ocserv
