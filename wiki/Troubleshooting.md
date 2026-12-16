@@ -42,6 +42,10 @@ Anything that isn't a `note:` line is a real error — fix the directive it name
 
 ---
 
+### `no usable firewall: the host kernel has neither nftables nor iptables with ipset`
+
+The host kernel has no nftables (typical for a NAS) and the iptables and ipset modules the fallback needs are not loaded. A container cannot load them; do it on the host, once per boot — the list is on the [[NAS]] page.
+
 ## Clients can't connect at all
 
 - **Port not reachable:** confirm the host publishes the port and the firewall/router forwards it. `ss -lntp | grep <port>` on the host should show docker-proxy listening.

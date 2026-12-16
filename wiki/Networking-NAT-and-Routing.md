@@ -43,7 +43,7 @@ Inspect it live:
 docker exec ocserv-server nft list table inet ocserv
 ```
 
-> The image is built with ocserv's **nftables** firewall backend and ships `nft` (not `iptables`). `--cap-add=NET_ADMIN` is required to install these rules.
+> `--cap-add=NET_ADMIN` is required to install these rules. On a host kernel without nftables (NAS units) the image installs the same rules with iptables-legacy and ipset instead — chains `OCSERV_*` in place of the tables shown on this page; `docker exec ocserv-server network-diagnostic` prints whichever is in use. See [[NAS]].
 
 ## MSS clamping
 

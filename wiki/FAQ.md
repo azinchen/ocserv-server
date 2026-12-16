@@ -10,7 +10,7 @@ Everything ocserv supports — the image runs unmodified ocserv, so it is not li
 No. It needs `--cap-add=NET_ADMIN`, the `/dev/net/tun` device, and `net.ipv4.ip_forward=1`. `--privileged` works but is discouraged. See [Configuration Reference#capabilities-devices-sysctls](Configuration-Reference#capabilities-devices-sysctls).
 
 **Does it use iptables?**
-No — it's built with ocserv's nftables backend and ships `nft`. Container NAT is set up as an nftables `inet` table. See [[Networking NAT and Routing]].
+Only where it has to. Container NAT is set up as an nftables `inet` table; on a host kernel without nftables (NAS units) the image falls back to iptables-legacy with ipset by itself. See [[Networking NAT and Routing]] and [[NAS]].
 
 **Does it support `PUID`/`PGID`?**
 No. Those LinuxServer-style variables are ignored. ocserv drops privileges via `run-as-user`/`run-as-group` in the config.

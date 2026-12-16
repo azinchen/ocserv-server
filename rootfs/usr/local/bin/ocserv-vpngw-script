@@ -118,23 +118,20 @@ case "$reason" in
             # Snapshot the session's counters into the history file BEFORE
             # tearing anything down. ocserv hands us its own totals in the
             # environment (STATS_BYTES_IN = from the client, STATS_BYTES_OUT
-            # = to the client); the nft counters add the per-path split.
+            # = to the client); the firewall counters add the per-path split.
             if [ -n "$ip4" ] && [ -f "$sess_file" ]; then
                 read -r h_user h_gw _ h_ip6 h_bp < "$sess_file" || h_user=""
                 if [ -n "$h_user" ]; then
-                    h_t="$(acct_table)"
-                    h_s="$(acct_sid "$ip4")"
                     h_conn="-"; h_client="-"; h_dev="-"
                     [ -f "$vpngw_state_dir/acct/$ip4" ] \
                         && read -r h_conn h_client h_dev < "$vpngw_state_dir/acct/$ip4"
-                    h_up="$(acct_counter_bytes "$h_t" "a_${h_s}_up")"
-                    h_dn="$(acct_counter_bytes "$h_t" "a_${h_s}_dn")"
+                    h_up="$(acct_bytes "$ip4" up)"
+                    h_dn="$(acct_bytes "$ip4" dn)"
                     h_pools=""
                     for h_p in $(printf '%s' "$h_bp" | tr '+' ' '); do
                         [ "$h_p" = "-" ] && continue
-                        h_pi="$(acct_pool_id "$h_p")"
-                        h_pu="$(acct_counter_bytes "$h_t" "a_${h_s}_${h_pi}_up")"
-                        h_pd="$(acct_counter_bytes "$h_t" "a_${h_s}_${h_pi}_dn")"
+                        h_pu="$(acct_bytes "$ip4" up "$h_p")"
+                        h_pd="$(acct_bytes "$ip4" dn "$h_p")"
                         h_pools="${h_pools:+$h_pools,}$h_p=${h_pu:-0}:${h_pd:-0}"
                     done
                     printf '%s %s %s %s %s %s %s %s %s %s %s %s %s\n' \

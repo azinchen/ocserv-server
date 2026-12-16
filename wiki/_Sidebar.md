@@ -25,6 +25,7 @@
 - [[Session Accounting]]
 - [[Health Monitor]]
 - [[Clients and Devices]]
+- [[NAS]]
 
 **Under the hood**
 - [[Architecture and Internals]]

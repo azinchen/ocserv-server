@@ -9,7 +9,7 @@ How the image is built and what happens when the container starts.
 | Base | Alpine Linux |
 | Init / supervisor | s6-overlay |
 | VPN | ocserv (built from source) |
-| Firewall backend | nftables (`nft`) |
+| Firewall backend | nftables (`nft`); iptables-legacy + ipset on kernels without it (see [[NAS]]) |
 | Build system | Meson + Ninja |
 
 ## Multi-stage build
@@ -84,7 +84,7 @@ All env-var defaults live in one helper, `/usr/local/bin/backend-functions`, whi
 | `/usr/share/ocserv/ocserv.conf.template` | Bundled default config |
 | `/usr/sbin/ocserv`, `/usr/sbin/ocserv-worker` | The server |
 | `/usr/bin/occtl`, `/usr/bin/ocpasswd` | Control + user tools |
-| `/usr/libexec/ocserv-fw` | Per-user firewall helper (nftables) |
+| `/usr/libexec/ocserv-fw` | Per-user firewall helper (nftables only) |
 | `/usr/local/bin/` | Helper scripts: `backend-functions` (shared env/config helpers) and the admin commands `network-diagnostic`, `session-report` (per-session traffic accounting), `healthcheck` (the Docker health probe), `vpngw-reload`, `vpngw-gw-resolve`, `bypass-reload`, `bypass-fetch`, `cert-reload` (all runnable via `docker exec`) |
 | `/etc/ocserv/pools/` | Destination-bypass pool lists (`<name>.list`, on your volume) |
 | `/run/ocserv/` | PID + control sockets |
