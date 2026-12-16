@@ -7,6 +7,8 @@ FROM alpine:${ALPINE_VERSION} AS ocserv-build
 
 ARG OCSERV_VERSION=1.6.1
 
+COPY patches/ /tmp/patches/
+
 RUN set -eux && \
     apk --no-cache --no-progress add \
         build-base=0.5-r4 \
@@ -16,7 +18,7 @@ RUN set -eux && \
         pkgconf=3.0.11-r0 \
         gnutls-dev=3.8.14-r0 \
         readline-dev=8.3.3-r1 \
-        libtasn1-dev=4.21.0-r0 \
+        libtasn1-dev=4.21.0-r1 \
         talloc-dev=2.4.4-r1 \
         libseccomp-dev=2.6.2-r0 \
         libnl3-dev=3.12.0-r0 \
@@ -31,6 +33,7 @@ RUN set -eux && \
     curl -fsSL "https://www.infradead.org/ocserv/download/ocserv-${OCSERV_VERSION}.tar.xz" -o /tmp/ocserv.tar.xz && \
     tar -C /tmp -xf /tmp/ocserv.tar.xz && \
     cd /tmp/ocserv-* && \
+    for p in /tmp/patches/*.patch; do patch -p1 -F0 -i "$p" || exit 1; done && \
     meson setup builddir --prefix=/usr --sysconfdir=/etc/ocserv --localstatedir=/var --buildtype=release && \
     ninja -C builddir && \
     DESTDIR=/pkg meson install -C builddir --no-rebuild && \
