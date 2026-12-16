@@ -16,7 +16,7 @@ RUN set -eux && \
         pkgconf=3.0.11-r0 \
         gnutls-dev=3.8.14-r0 \
         readline-dev=8.3.3-r1 \
-        libtasn1-dev=4.21.0-r0 \
+        libtasn1-dev=4.21.0-r1 \
         talloc-dev=2.4.4-r1 \
         libseccomp-dev=2.6.2-r0 \
         libnl3-dev=3.12.0-r0 \
