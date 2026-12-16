@@ -1031,8 +1031,14 @@ PROBE_ARMED=0
 PROBE_LOCK_WAIT="${PROBE_LOCK_WAIT:-10}"
 PROBE_LOCKED=0
 
-fetch_url() { # $1 = url; prints the body (busybox wget, no cert verification)
-    wget -q -T "$PROBE_WGET_TIMEOUT" -O - "$1" 2>/dev/null
+fetch_url() { # $1 = url; prints the body
+    # busybox wget cannot verify a certificate against an IPv6 literal (it hands
+    # the bracketed host to the TLS helper, which matches no SAN), so that case
+    # runs unverified. The body only tells which address the far side saw.
+    case "$1" in
+        *"://["*) wget -q -T "$PROBE_WGET_TIMEOUT" --no-check-certificate -O - "$1" 2>/dev/null ;;
+        *)        wget -q -T "$PROBE_WGET_TIMEOUT" -O - "$1" 2>/dev/null ;;
+    esac
 }
 
 probe_cleanup() {
