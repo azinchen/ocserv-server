@@ -20,10 +20,14 @@ fi
 # Watch the directories holding the cert/key files (not the files themselves) so
 # atomic rename-replace renewals are caught; cert-reload filters events down to
 # the actual cert/key basenames.
+# The :nwy mask (created / writable close / moved in) is essential: the default
+# all-events mask includes reads, and ocserv reads these files on every reload -
+# an unmasked watch turned one renewal into more than a hundred reloads. "n" is
+# for symlinks that are removed and created again, as certbot does.
 set --
 for d in $(cert_watch_dirs); do
     if [ -d "$d" ]; then
-        set -- "$@" "$d"
+        set -- "$@" "$d:nwy"
     else
         log_error "[CERT-WATCH] Directory $d does not exist; not watching it"
     fi
