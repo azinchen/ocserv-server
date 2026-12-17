@@ -115,13 +115,13 @@ for dev in $gw_ifs4; do
     nat_rules="$nat_rules
         ip saddr $vpn_subnet oifname \"$dev\" masquerade"
 done
-if [ "$ipv6_nat" = "1" ]; then
-    for dev in $gw_ifs6; do
-        log "[INIT-NAT] Gateway egress via $dev: masquerading $ipv6_subnet"
-        nat_rules="$nat_rules
+# Both families, whatever IPV6_NAT says: the gateway needs no route back to our
+# subnets. IPv6 toward a gateway on WAN_IF itself is masqueraded by init-vpngw.
+for dev in $gw_ifs6; do
+    log "[INIT-NAT] Gateway egress via $dev: masquerading $ipv6_subnet"
+    nat_rules="$nat_rules
         ip6 saddr $ipv6_subnet oifname \"$dev\" masquerade"
-    done
-fi
+done
 
 gw_fwd_rules=""
 gw_fwd_seen=""
@@ -162,10 +162,12 @@ if [ "$fw_backend" != "nft" ]; then
                 echo "-A OCSERV_NAT -s $vpn_subnet -o $dev -j MASQUERADE"
             done
             echo 'COMMIT'
-        elif [ "$ipv6_nat" = "1" ] && fw_nat6; then
+        elif fw_nat6; then
             echo '*nat'
             echo ':OCSERV_NAT - [0:0]'
-            for dev in $wan_if $gw_ifs6; do
+            nat6_devs="$gw_ifs6"
+            [ "$ipv6_nat" = "1" ] && nat6_devs="$wan_if $gw_ifs6"
+            for dev in $nat6_devs; do
                 echo "-A OCSERV_NAT -s $ipv6_subnet -o $dev -j MASQUERADE"
             done
             echo 'COMMIT'
@@ -174,7 +176,7 @@ if [ "$fw_backend" != "nft" ]; then
     for fam in $(ipt_families); do
         ipt_nat_text "$fam" | ipt_restore "$fam"
         ipt_jump "$fam" filter FORWARD OCSERV_FWD
-        if [ "$fam" = 4 ] || { [ "$ipv6_nat" = "1" ] && fw_nat6; }; then
+        if [ "$fam" = 4 ] || fw_nat6; then
             ipt_jump "$fam" nat POSTROUTING OCSERV_NAT
         fi
     done

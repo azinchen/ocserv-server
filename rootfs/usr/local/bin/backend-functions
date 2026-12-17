@@ -39,6 +39,7 @@ vpn_gateway="${VPN_GATEWAY:-}"
 vpn_gateway6="${VPN_GATEWAY6:-}"
 vpn_gateway_table="${VPN_GATEWAY_TABLE:-100}"
 vpn_gateway_rule_prio="${VPN_GATEWAY_RULE_PRIO:-1000}"
+vpn_local_rule_prio="${VPN_LOCAL_RULE_PRIO:-700}"
 vpn_gateways="${VPN_GATEWAYS:-}"
 vpn_gateways6="${VPN_GATEWAYS6:-}"
 vpn_gateways_file="${VPN_GATEWAYS_FILE:-}"
@@ -1312,6 +1313,92 @@ vpngw_killswitch_rules() {
     esac
 }
 
+# Does any gateway (a named one or the subnet default) route IPv6?
+vpngw_routes_ipv6() {
+    _ri6="-"
+    [ -f "$vpngw_state_dir/subnet" ] && { read -r _ _ri6 < "$vpngw_state_dir/subnet" || true; }
+    case "${_ri6:--}" in -|block|direct) : ;; *) return 0 ;; esac
+    [ -f "$vpngw_state_dir/gateways" ] \
+        && awk 'NF && $4 != "block" { f = 1 } END { exit !f }' "$vpngw_state_dir/gateways"
+}
+
+# A gateway applies to a client's traffic for the outside. What is addressed to
+# another client stays here: "to <client subnet> lookup main" rules, stronger
+# than every gateway and bypass rule - a gateway's table holds only a default
+# route and would send it out through the gateway. IPv6 only where a gateway
+# routes it; a blocked family stays blocked, also between clients.
+vpngw_local_rules_clear() {
+    for _lr_f in -4 -6; do
+        _n=0
+        while [ "$_n" -lt 4 ] && ip "$_lr_f" rule del priority "$vpn_local_rule_prio" 2>/dev/null; do
+            _n=$((_n + 1))
+        done
+    done
+    return 0
+}
+vpngw_local_rules() {
+    ip rule add to "$vpn_subnet" lookup main priority "$vpn_local_rule_prio" || return 1
+    if fw_ipv6 && vpngw_routes_ipv6; then
+        ip -6 rule add to "$ipv6_subnet" lookup main priority "$vpn_local_rule_prio" || return 1
+    fi
+    return 0
+}
+
+# NAT66 toward gateways on WAN_IF, as IPv4 is masqueraded there (init-nat): the
+# gateway then needs no route back to the clients' IPv6 subnet, whatever
+# IPV6_NAT says. Chosen by what sends a packet to a gateway - the bypass mark
+# or the session's set, in the kill switch's order - not by next hop, so a
+# re-resolved gateway needs no rebuild. IPv6 that leaves directly is left to
+# IPV6_NAT. Prints "mark <mark>|set <set>|net <subnet>" and masq|skip.
+vpngw_nat6_plan() {
+    if [ -f "$vpngw_state_dir/bypass_targets" ]; then
+        awk '!seen[$3]++ { print $2, $3 }' "$vpngw_state_dir/bypass_targets" \
+        | while read -r _nt _nm; do
+            case "$_nt" in
+                direct) echo "mark $_nm skip" ;;
+                block)  : ;;
+                *)  awk -v n="$_nt" -v m="$_nm" '$1 == n && $4 != "block" { print "mark " m " masq" }' \
+                        "$vpngw_state_dir/gateways" 2>/dev/null || true ;;
+            esac
+        done
+    fi
+    if [ -f "$vpngw_state_dir/gateways" ]; then
+        awk 'NF && $4 != "block" { print "set gw_" $1 "_v6 masq" }' "$vpngw_state_dir/gateways"
+    fi
+    [ -f "$vpngw_state_dir/users" ] && echo "set direct_v6 skip"
+    _ns6="-"
+    [ -f "$vpngw_state_dir/subnet" ] && { read -r _ _ns6 < "$vpngw_state_dir/subnet" || true; }
+    case "${_ns6:--}" in -|block|direct) : ;; *) echo "net $ipv6_subnet masq" ;; esac
+    return 0
+}
+
+vpngw_nat6_rules() {
+    vpngw_nat6_plan | while read -r _nk _nv _na; do
+        case "$_nk" in
+            mark) _nw="meta nfproto ipv6 meta mark $_nv" ;;
+            set)  _nw="ip6 saddr @$_nv" ;;
+            *)    _nw="ip6 saddr $_nv" ;;
+        esac
+        if [ "$_na" = masq ]; then printf '%s oifname "%s" masquerade\n' "$_nw" "$wan_if"
+        else printf '%s accept\n' "$_nw"; fi
+    done
+}
+
+ipt_nat6_text() {
+    echo '*nat'
+    echo ':OCSERV_GWNAT - [0:0]'
+    vpngw_nat6_plan | while read -r _nk _nv _na; do
+        case "$_nk" in
+            mark) _nw="-m mark --mark $_nv" ;;
+            set)  _nw="-m set --match-set oc.$_nv src" ;;
+            *)    _nw="-s $_nv" ;;
+        esac
+        if [ "$_na" = masq ]; then printf -- '-A OCSERV_GWNAT %s -o %s -j MASQUERADE\n' "$_nw" "$wan_if"
+        else printf -- '-A OCSERV_GWNAT %s -j RETURN\n' "$_nw"; fi
+    done
+    echo 'COMMIT'
+}
+
 # ---- The kill switch on the iptables backend --------------------------------
 # iptables has no next-hop match. A gateway that sits on another interface
 # than the WAN is guarded by interface: its traffic may leave through that
@@ -1320,14 +1407,19 @@ vpngw_killswitch_rules() {
 # route at the end of every gateway table (table_fallback) is the guard.
 # "RETURN" stands where nft says "accept": the packet goes on to the rules
 # after the kill switch.
+# Destinations in the client subnet itself are looked up in the main table
+# (vpngw_local_rules). An address no client has at the moment ends at the
+# default route there; nft stops it by next hop, here it takes a rule.
 ipt_guard_rules() { # $1 = 4|6, $2 = gateway address, $3... = the match
     _ig_f="$1"; _ig_gw="$2"
+    if [ "$1" = 4 ]; then _ig_net="$vpn_subnet"; else _ig_net="$ipv6_subnet"; fi
     shift 2
     _ig_dev="$(gw_egress_dev "-$_ig_f" "$_ig_gw")"
     if [ -n "$_ig_dev" ] && [ "$_ig_dev" != "$wan_if" ]; then
         printf -- '-A OCSERV_GW %s -o %s -j RETURN\n' "$*" "$_ig_dev"
         printf -- '-A OCSERV_GW %s -o %s -j DROP\n' "$*" "$wan_if"
     else
+        printf -- '-A OCSERV_GW %s -d %s -o %s -j DROP\n' "$*" "$_ig_net" "$wan_if"
         printf -- '-A OCSERV_GW %s -o %s -j RETURN\n' "$*" "$wan_if"
     fi
 }
@@ -1379,15 +1471,21 @@ ipt_killswitch_rules() { # $1 = 4|6
         case "$_sub4" in
             -)     : ;;
             block) printf -- '-A OCSERV_GW -s %s -o %s -j DROP\n' "$vpn_subnet" "$wan_if" ;;
-            *)     [ "$(gw_egress_dev -4 "$_sub4")" = "$wan_if" ] \
-                       || printf -- '-A OCSERV_GW -s %s -o %s -j DROP\n' "$vpn_subnet" "$wan_if" ;;
+            *)     if [ "$(gw_egress_dev -4 "$_sub4")" = "$wan_if" ]; then
+                       printf -- '-A OCSERV_GW -s %s -d %s -o %s -j DROP\n' "$vpn_subnet" "$vpn_subnet" "$wan_if"
+                   else
+                       printf -- '-A OCSERV_GW -s %s -o %s -j DROP\n' "$vpn_subnet" "$wan_if"
+                   fi ;;
         esac
     else
         case "$_sub6" in
             direct)  : ;;
             -|block) printf -- '-A OCSERV_GW -i %s -j DROP\n' "$vpn_if" ;;
-            *)       [ "$(gw_egress_dev -6 "$_sub6")" = "$wan_if" ] \
-                         || printf -- '-A OCSERV_GW -s %s -o %s -j DROP\n' "$ipv6_subnet" "$wan_if" ;;
+            *)       if [ "$(gw_egress_dev -6 "$_sub6")" = "$wan_if" ]; then
+                         printf -- '-A OCSERV_GW -s %s -d %s -o %s -j DROP\n' "$ipv6_subnet" "$ipv6_subnet" "$wan_if"
+                     else
+                         printf -- '-A OCSERV_GW -s %s -o %s -j DROP\n' "$ipv6_subnet" "$wan_if"
+                     fi ;;
         esac
     fi
     return 0
@@ -1443,6 +1541,10 @@ ipt_load_killswitch() {
         ipt_jump_first "$_fam" filter FORWARD OCSERV_GW || return 1
         ipt_jump "$_fam" mangle PREROUTING OCSERV_BLK || return 1
     done
+    if fw_ipv6 && fw_nat6; then
+        ipt_nat6_text | ipt_restore 6 || return 1
+        ipt_jump_first 6 nat POSTROUTING OCSERV_GWNAT || return 1
+    fi
     return 0
 }
 
@@ -1454,6 +1556,7 @@ vpngw_load_killswitch() {
     fi
     _sets="$(vpngw_killswitch_sets)"
     _rules="$(vpngw_killswitch_rules)"
+    _nat6="$(vpngw_nat6_rules)"
     nft delete table inet ocserv_gw 2>/dev/null || true
     nft -f - <<EOF
 table inet ocserv_gw {
@@ -1461,6 +1564,10 @@ $(printf '%s' "$_sets" | awk 'NF { print "    " $0 }')
     chain forward {
         type filter hook forward priority -10; policy accept;
 $(printf '%s' "$_rules" | awk 'NF { print "        " $0 }')
+    }
+    chain postrouting {
+        type nat hook postrouting priority 90; policy accept;
+$(printf '%s' "$_nat6" | awk 'NF { print "        " $0 }')
     }
 }
 EOF
@@ -1594,6 +1701,41 @@ vpngw_reconcile_gateways() {
         fi
     fi
     return 0
+}
+
+# ---- File watchers (svc-vpngw-watch, svc-bypass-watch) ----------------------
+# Run a reload command on every save in the given directories; never returns.
+#   $1 = reload command   $2 = log lines to print once the watch is in place
+#   $3... = directories
+# The order matters. The watch is armed first, and only then one catch-up
+# reload picks up whatever was saved since init read the files. With the reload
+# first, a save between its read and the start of inotifyd was seen by neither.
+# A save during the catch-up reload is queued by inotifyd and applied right
+# after it; the reload commands serialise on their lock.
+# Watching the directory (not the file) survives atomic rename-replace saves;
+# the reload command filters events by file name. The :yw mask (moved in /
+# writable close) is essential: the default all-events mask includes reads, and
+# the reload itself READS files in the watched directory - an unmasked watch
+# feeds back into an event storm.
+watch_dirs_and_catch_up() {
+    _wd_cmd="$1"; _wd_say="$2"
+    shift 2
+    (
+        # inotifyd replaces this service's shell and keeps its PID; the watch
+        # is in place once that process holds an inotify watch for each directory
+        _n=0
+        while [ "$_n" -lt 100 ] \
+            && [ "$(cat "/proc/$$/fdinfo"/* 2>/dev/null | grep -c '^inotify wd:')" -lt "$#" ]; do
+            sleep 0.1; _n=$((_n + 1))
+        done
+        printf '%s\n' "$_wd_say" | while IFS= read -r _l; do log "$_l"; done
+        "$_wd_cmd" || true
+    ) &
+    for _d in "$@"; do
+        shift
+        set -- "$@" "$_d:yw"
+    done
+    exec inotifyd "$_wd_cmd" "$@"
 }
 
 # ---- Egress probe machinery (shared: network-diagnostic, healthcheck) ------

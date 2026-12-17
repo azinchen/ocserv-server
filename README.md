@@ -141,6 +141,7 @@ Grouped by feature; every variable is one line here — the **[Configuration Ref
 | `VPN_GATEWAY_TABLE` | `100` | Routing table for gateway mode (advanced). |
 | `VPN_GATEWAY_RULE_PRIO` | `1000` | Priority of the subnet policy rule (advanced). |
 | `VPN_GATEWAY_USER_RULE_PRIO` | `900` | Priority of per-user policy rules (advanced). |
+| `VPN_LOCAL_RULE_PRIO` | `700` | Priority of the rule that keeps client-to-client traffic out of the gateways (advanced). |
 
 ### Destination bypass — [details][wiki-bypass]
 
