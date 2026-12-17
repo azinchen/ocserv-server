@@ -27,7 +27,7 @@ So:
 - **Latest development build:** `ghcr.io/azinchen/ocserv-server:dev`
 - **Latest release:** `azinchen/ocserv-server:latest` (or pin a specific `:<ocserv_version>-<n>`, e.g. `:1.6.0-1`)
 
-Branch builds are for `linux/amd64` only, for speed; `main` and releases are multi-arch: `linux/amd64`, `linux/arm64` and `linux/riscv64` (releases 1.6.0-2 and 1.6.0-3 have no riscv64 image). Alpine builds its packages at a different pace per architecture, so the package updater pins a version per architecture where they differ, and an Alpine bump waits until the new base image exists for all three.
+Branch builds are for `linux/amd64` only, for speed, except that a pull request that changes the `Dockerfile` is built for every platform; `main` and releases are multi-arch: `linux/amd64`, `linux/arm64` and `linux/riscv64` (releases 1.6.0-2 and 1.6.0-3 have no riscv64 image). Alpine builds its packages at a different pace per architecture, so the package updater pins a version per architecture where they differ, and an Alpine bump waits until the new base image exists for all three.
 
 ## Pulling the newest dev image
 
