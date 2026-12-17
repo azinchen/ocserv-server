@@ -163,7 +163,13 @@ jobs:
         id: get-version
         shell: bash
         run: |
-          TAG=$(curl -Ls https://gitlab.com/api/v4/projects/openconnect%2Focserv/repository/tags | jq -r ".[0].name")
+          # Latest stable release tag (X.Y.Z) from the upstream GitLab project
+          TAG=$(curl -fsSL --retry 3 "https://gitlab.com/api/v4/projects/openconnect%2Focserv/repository/tags?per_page=100" \
+            | jq -r '[.[] | select(.name | test("^v?[0-9]+\\.[0-9]+\\.[0-9]+$"))][0].name')
+          if [ -z "$TAG" ] || [ "$TAG" = "null" ]; then
+            echo "Failed to determine latest ocserv tag" >&2
+            exit 1
+          fi
           OCSERV_VERSION=${TAG#v}
           BRANCH_NAME="bot/update-ocserv-version"
 
