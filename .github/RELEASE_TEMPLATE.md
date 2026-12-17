@@ -6,7 +6,7 @@ Versioning: releases are tagged <ocserv_version>-<n> (no "v" prefix), where
 image revision for that ocserv version - starting at 0 and incrementing with
 each release, resetting to 0 when ocserv is bumped. Examples: 1.6.0-0,
 1.6.0-1, then after an upstream bump 1.7.0-0. The tag must match the
-Dockerfile's OCSERV_VERSION. Pre-releases append -alpha/-beta/-rc and are
+Dockerfile's OCSERV_VERSION - CI enforces this. Pre-releases append -alpha/-beta/-rc and are
 not tagged latest.
 
 Usage: create the GitHub release for the tag, copy this template into the
