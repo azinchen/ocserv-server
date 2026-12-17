@@ -1079,6 +1079,7 @@ acct_history_file() {
 # Remove every policy rule and kill-switch entry for a session's addresses.
 # Idempotent; used on disconnect, before (re)applying a session, and by reload.
 #   $1 = IPv4 (may be empty)   $2 = IPv6 (may be empty)
+#   $3 = "keep-block" leaves the block sets alone (vpngw_move_session)
 vpngw_cleanup_session() {
     _ip4="${1:-}"
     _ip6="${2:-}"
@@ -1090,7 +1091,7 @@ vpngw_cleanup_session() {
         done
         ip rule del from "$_ip4" priority "$((_prio + 1))" 2>/dev/null || true
         fw_set_del direct_v4 "$_ip4"
-        fw_set_del v4_block "$_ip4"
+        [ "${3:-}" = "keep-block" ] || fw_set_del v4_block "$_ip4"
     fi
     if [ -n "$_ip6" ]; then
         _n=0
@@ -1099,7 +1100,7 @@ vpngw_cleanup_session() {
         done
         ip -6 rule del from "$_ip6" priority "$((_prio + 1))" 2>/dev/null || true
         fw_set_del direct_v6 "$_ip6"
-        fw_set_del v6_block "$_ip6"
+        [ "${3:-}" = "keep-block" ] || fw_set_del v6_block "$_ip6"
     fi
     # Remove the address from every gateway's set (harmless if it was never a
     # member, e.g. a family the gateway blocks has no gw_<name>_vN set).
@@ -1203,6 +1204,39 @@ vpngw_apply_session() {
     fi
     log "[VPNGW] User '$_u' ($_ip4${_ip6:+, $_ip6}) routed via gateway '$_gw' (table $_table; v4=$_gw4 v6=$_gw6)"
     return 0
+}
+
+# Move a connected session to another gateway and other pools, in place. The
+# session is in the block sets from before its old rules go until the new ones
+# are complete: the kill switch accepts a gateway's users before it looks at the
+# block sets, so nothing is refused once the new rules are there, and nothing
+# can leave by the default route in between or when a step fails.
+#   $1 = username   $2 = gateway name, "direct" or "-" (none: subnet default)
+#   $3 = IPv4       $4 = IPv6 (may be empty)   $5... = pool names
+# Returns 0 when moved, 1 when the session is now blocked because the new rules
+# could not be installed, 2 when it could not be blocked first (nothing moved).
+vpngw_move_session() {
+    _mv_u="$1"; _mv_gw="$2"; _mv_ip4="$3"; _mv_ip6="$4"
+    shift 4
+    fw_set_add v4_block "$_mv_ip4" || return 2
+    if [ -n "$_mv_ip6" ]; then fw_set_add v6_block "$_mv_ip6" || return 2; fi
+    vpngw_cleanup_session "$_mv_ip4" "$_mv_ip6" keep-block
+    if { [ "$_mv_gw" = "-" ] || vpngw_apply_session "$_mv_u" "$_mv_gw" "$_mv_ip4" "$_mv_ip6"; } \
+        && bypass_apply_session "$_mv_ip4" "$_mv_ip6" "$@"; then
+        # a family the new gateway blocks stays in its block set
+        _mv_fam="$(awk -v n="$_mv_gw" '$1 == n { f = ($3 == "block") ($4 == "block"); print f; exit }' \
+            "$vpngw_state_dir/gateways" 2>/dev/null)"
+        case "$_mv_fam" in 1?) : ;; *) fw_set_del v4_block "$_mv_ip4" ;; esac
+        if [ -n "$_mv_ip6" ]; then
+            case "$_mv_fam" in ?1) : ;; *) fw_set_del v6_block "$_mv_ip6" ;; esac
+        fi
+        return 0
+    fi
+    vpngw_cleanup_session "$_mv_ip4" "$_mv_ip6" keep-block
+    # already in the block sets; on the iptables backend this adds the ICMP error
+    fw_block_add 4 "$_mv_ip4" || true
+    [ -z "$_mv_ip6" ] || fw_block_add 6 "$_mv_ip6" || true
+    return 1
 }
 
 # ---- Kill-switch ruleset (inet ocserv_gw) ----------------------------------

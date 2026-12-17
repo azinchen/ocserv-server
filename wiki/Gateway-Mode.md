@@ -225,6 +225,8 @@ docker exec <container> vpngw-reload
 
 `vpngw-reload` rebuilds the map and applies the differences to **already-connected sessions in place** — no tunnel drop. A user whose gateway changed is moved to the new one, a newly-added user is steered immediately, and a removed user falls back to `VPN_GATEWAY`/the default route. The new file is validated in full first: if it names an undefined gateway the reload aborts and live sessions are left exactly as they were.
 
+A move is fail-closed like everything else here: if the new routing of a connected user cannot be installed, that session is **blocked** (never left to the default route), the log names the user, and `vpngw-reload` exits with `1`. Run `vpngw-reload` again once the cause is gone, or let the user reconnect.
+
 To apply on every save automatically, set **`VPN_USER_GATEWAY_WATCH=1`** — a small watcher service runs `vpngw-reload` for you whenever the file changes.
 
 > The connect/disconnect hook is installed whenever `VPN_USER_GATEWAY_FILE` is set, even if the file is empty or absent at startup — so you can start with no mappings and add them entirely at runtime. Named gateways themselves (`VPN_GATEWAYS`) are still fixed at startup; the file changes only *which user uses which existing gateway*.

@@ -116,12 +116,13 @@ Grouped by feature; every variable is one line here — the **[Configuration Ref
 | `VPN_IF` | `vpns+` | Tunnel device pattern; matches `device = vpns` in `ocserv.conf`. |
 | `MSS` | _(unset)_ | Clamp client TCP MSS (e.g. `1300`) when the client path MTU is small and PMTUD is broken. |
 | `TTL_SET` | _(unset)_ | Rewrite the TTL/hop-limit of client traffic on egress (e.g. `64`); hides every hop behind this server from client traceroutes. |
+| `FIREWALL_BACKEND` | `auto` | nftables, or iptables on a kernel without it (NAS units); `nft` or `iptables` forces one. |
 
 ### IPv6
 
 | Variable | Default | Description |
 |---|---|---|
-| `IPV6_FORWARD` | `1` | Enable IPv6 forwarding inside the container. |
+| `IPV6_FORWARD` | `1` | Make sure IPv6 forwarding is on; `0` leaves the container's setting as it is. |
 | `IPV6_NAT` | `0` | Enable IPv6 masquerade (NAT66) for `IPV6_SUBNET` — see the wiki before turning on. |
 | `IPV6_SUBNET` | `fda9:…::/64` | ULA subnet to masquerade when `IPV6_NAT=1`. |
 

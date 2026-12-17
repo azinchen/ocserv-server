@@ -23,7 +23,7 @@ Every feature works on both backends: NAT and forwarding, the MSS clamp, gateway
 | TTL / hop-limit target | `TTL_SET` is skipped with a warning; forwarded traffic keeps its own TTL |
 | IPv6 NAT table | `IPV6_NAT=1` cannot masquerade. One warning is logged, and client IPv6 that would have needed NAT is dropped, never sent out un-NATed |
 | ip6tables not loaded at all | client IPv6 is not forwarded, with a warning |
-| REJECT target | blocked traffic (a `block` gateway, a `block` bypass target, a family a gateway does not carry) is refused by a routing table that holds one `prohibit` route — the client still gets an ICMP error at once |
+| REJECT target | blocked traffic (a `block` gateway, a `block` bypass target, a family a gateway does not carry) is refused by a routing table that holds one `prohibit` route — the client still gets an ICMP error at once. That is before the traffic counters, so `session-report` shows `blocked (rejected)` as 0 |
 | next-hop match | the kill switch guards gateways by interface; see [Gateway Mode](Gateway-Mode#on-the-iptables-backend) |
 
 Names of gateways and bypass pools are limited to 16 characters on this backend (ipset names are short); a longer one stops the start with a line that says so.
