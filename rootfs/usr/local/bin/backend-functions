@@ -238,6 +238,15 @@ fw_name() { # $1 = nat|killswitch|bypass
 # without its kill switch must not come up.
 fw_detect() {
     mkdir -p "$fw_state_dir"
+    # Neither backend can do anything without CAP_NET_ADMIN (bit 12 of the
+    # effective set); say so instead of blaming the host kernel
+    _fd_caps="$(awk '/^CapEff:/ { print $2 }' /proc/self/status 2>/dev/null)"
+    if [ -n "$_fd_caps" ] && [ $(( (0x$_fd_caps >> 12) & 1 )) -eq 0 ]; then
+        log_error "[INIT-NAT] The container has no NET_ADMIN capability; the firewall cannot be set up and the VPN server is not started. Add to the service in your compose file:"
+        log_error "[INIT-NAT]     cap_add:"
+        log_error "[INIT-NAT]       - NET_ADMIN"
+        return 1
+    fi
     _fd_nft() {
         nft add table inet ocserv_probe 2>/dev/null || return 1
         nft delete table inet ocserv_probe 2>/dev/null

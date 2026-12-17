@@ -42,6 +42,10 @@ Anything that isn't a `note:` line is a real error — fix the directive it name
 
 ---
 
+### `The container has no NET_ADMIN capability`
+
+The firewall, the routes and the tunnel interface all need it, so the VPN server is not started. Add `cap_add: [NET_ADMIN]` to the service (or `--cap-add=NET_ADMIN`) and recreate the container.
+
 ### `no usable firewall: the host kernel has neither nftables nor iptables with ipset`
 
 The host kernel has no nftables (typical for a NAS) and the iptables and ipset modules the fallback needs are not loaded. A container cannot load them; do it on the host, once per boot — the list is on the [[NAS]] page.
