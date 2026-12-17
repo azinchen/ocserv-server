@@ -973,6 +973,7 @@ if [ -d "$vpngw_state_dir/sessions" ]; then
             _bad=""
             case "$_g" in
                 -) : ;; # unmapped: covered by the subnet rule, no per-session state
+                block) _bad="$_bad blocked-after-a-failed-reload" ;;
                 direct)
                     ip rule show 2>/dev/null | grep -q "from $_ip4 lookup main" \
                         || _bad="$_bad no-policy-rule"

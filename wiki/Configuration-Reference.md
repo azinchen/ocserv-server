@@ -30,7 +30,7 @@ These are read by the container's startup scripts (`backend-functions`) and driv
 
 | Variable | Default | Description |
 |---|---|---|
-| `IPV6_FORWARD` | `1` | Enable IPv6 forwarding sysctl inside the container. |
+| `IPV6_FORWARD` | `1` | `1`: make sure IPv6 forwarding is on in the container — switch it on where that is allowed, otherwise log which `--sysctl` to add. `0`: leave it alone — no check, and `TTL_SET` does not touch IPv6. `0` does **not switch forwarding off**: if the container is started with `net.ipv6.conf.all.forwarding=1` it stays on. To have it off, start the container with that sysctl set to `0`. |
 | `IPV6_NAT` | `0` | Enable IPv6 masquerade for `IPV6_SUBNET` on IPv6 that leaves directly (toward a gateway it is always masqueraded). Off by default — see the IPv6 warning below. |
 | `IPV6_SUBNET` | `fda9:4efe:7e3b:03ea::/64` | IPv6 ULA subnet to masquerade when `IPV6_NAT=1`. |
 

@@ -13,8 +13,10 @@
 #
 # The new maps are validated in full before any live state is touched: an
 # invalid file aborts the reload and leaves connected sessions exactly as they
-# were. The POOL SET is fixed at startup (nft sets and marking rules); a map
-# referencing a pool unknown at startup is rejected.
+# were. A session whose new routing cannot be installed is blocked, never left
+# to the default route, and the command exits with 1. The POOL SET is fixed at
+# startup (nft sets and marking rules); a map referencing a pool unknown at
+# startup is rejected.
 
 set -u
 
@@ -57,6 +59,7 @@ fi
     # currently unmapped (it follows the subnet/default route); the recorded
     # pools are '+'-joined ("-" = none).
     changed=0
+    failed=0
     if [ -d "$vpngw_state_dir/sessions" ]; then
         for rec in "$vpngw_state_dir"/sessions/*; do
             [ -f "$rec" ] || continue
@@ -69,38 +72,47 @@ fi
             [ -z "$newbp" ] && newbp="-"
             [ "$newgw" = "$s_oldgw" ] && [ "$newbp" = "${s_oldbp:--}" ] && continue
 
-            vpngw_cleanup_session "$s_ip4" "$s_ip6"
-            if [ "$newgw" != "-" ]; then
-                if vpngw_apply_session "$s_user" "$newgw" "$s_ip4" "$s_ip6"; then
-                    [ "$newgw" != "$s_oldgw" ] \
-                        && log "[VPNGW-RELOAD] User '$s_user' ($s_ip4) moved '$s_oldgw' -> '$newgw'"
-                else
-                    vpngw_cleanup_session "$s_ip4" "$s_ip6"
-                    log_error "[VPNGW-RELOAD] Could not apply gateway '$newgw' for '$s_user' ($s_ip4); left with no gateway"
-                    newgw="-"
-                    newbp="$(bypass_session_pools "$s_user" "$newgw" | tr ' ' '+')"
-                    [ -z "$newbp" ] && newbp="-"
-                fi
-            elif [ "$newgw" != "$s_oldgw" ]; then
-                log "[VPNGW-RELOAD] User '$s_user' ($s_ip4) unmapped; follows default/subnet route"
-            fi
-            # Re-register destination-bypass membership (cleanup above removed
-            # it; explicit and inherited pools both resolve via the new maps).
-            if [ "$newbp" != "-" ]; then
-                newbp_sp="$(echo "$newbp" | tr '+' ' ')"
-                # shellcheck disable=SC2086
-                if bypass_apply_session "$s_ip4" "$s_ip6" $newbp_sp; then
-                    [ "$newbp" != "${s_oldbp:--}" ] \
-                        && log "[VPNGW-RELOAD] User '$s_user' ($s_ip4) bypass pools now: $newbp_sp"
-                else
-                    log_error "[VPNGW-RELOAD] Warning: could not re-apply bypass pools for '$s_user' ($s_ip4)"
-                fi
-            elif [ "${s_oldbp:--}" != "-" ]; then
-                log "[VPNGW-RELOAD] User '$s_user' ($s_ip4) no longer bypasses the gateway"
-            fi
+            newbp_sp=""
+            [ "$newbp" != "-" ] && newbp_sp="$(echo "$newbp" | tr '+' ' ')"
+            # shellcheck disable=SC2086
+            vpngw_move_session "$s_user" "$newgw" "$s_ip4" "$s_ip6" $newbp_sp
+            case $? in
+                0)
+                    if [ "$newgw" != "$s_oldgw" ]; then
+                        if [ "$newgw" = "-" ]; then
+                            log "[VPNGW-RELOAD] User '$s_user' ($s_ip4) unmapped; follows default/subnet route"
+                        else
+                            log "[VPNGW-RELOAD] User '$s_user' ($s_ip4) moved '$s_oldgw' -> '$newgw'"
+                        fi
+                    fi
+                    if [ "$newbp" != "${s_oldbp:--}" ]; then
+                        if [ "$newbp" = "-" ]; then
+                            log "[VPNGW-RELOAD] User '$s_user' ($s_ip4) no longer bypasses the gateway"
+                        else
+                            log "[VPNGW-RELOAD] User '$s_user' ($s_ip4) bypass pools now: $newbp_sp"
+                        fi
+                    fi
+                    ;;
+                1)
+                    # Fail closed, as at connect. "block" in the record differs
+                    # from every mapping, so the next reload tries again.
+                    log_error "[VPNGW-RELOAD] Could not apply gateway '$newgw'${newbp_sp:+ and pools '$newbp_sp'} for '$s_user' ($s_ip4); the session is BLOCKED until a vpngw-reload succeeds or the user reconnects"
+                    newgw="block"; newbp="-"
+                    failed=$((failed + 1))
+                    ;;
+                *)
+                    log_error "[VPNGW-RELOAD] Could not change the kill switch for '$s_user' ($s_ip4); the session was not moved to '$newgw'"
+                    failed=$((failed + 1))
+                    continue
+                    ;;
+            esac
             printf '%s %s %s %s %s\n' "$s_user" "$newgw" "$s_ip4" "${s_ip6:--}" "$newbp" > "$rec"
-            changed=$((changed + 1))
+            [ "$newgw" = "block" ] || changed=$((changed + 1))
         done
+    fi
+    if [ "$failed" -gt 0 ]; then
+        log_error "[VPNGW-RELOAD] Reload finished with errors; $changed live session(s) updated, $failed failed"
+        exit 1
     fi
     log "[VPNGW-RELOAD] Reload complete; $changed live session(s) updated"
 ) 9>"$vpngw_state_dir/vpngw.lock"
