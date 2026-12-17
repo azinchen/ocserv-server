@@ -29,6 +29,7 @@ Set `VPN_GATEWAY` to the upstream container's IP on the shared Docker network:
 | `VPN_USER_GATEWAY_FILE` | _(unset)_ | File holding the username → gateway map (one per line), reloadable at runtime. See [Hot-reloading the user map](#hot-reloading-the-user-map). |
 | `VPN_USER_GATEWAY_WATCH` | `0` | `1` = auto-`vpngw-reload` when the map file changes. |
 | `VPN_GATEWAY_USER_RULE_PRIO` | `900` | Priority of the per-user policy rules (wins over the subnet rule). |
+| `VPN_LOCAL_RULE_PRIO` | `700` | Priority of the `to <VPN_SUBNET>` rule that keeps traffic between clients in this container; must be numerically lower (= stronger) than every other gateway and bypass rule priority. |
 
 When no egress control is set — `VPN_GATEWAY`/`VPN_GATEWAYS`/`VPN_GATEWAYS_FILE` unset and `VPN_GATEWAY6` unset or `direct` — the `init-vpngw` service is a no-op and ocserv behaves exactly as a standalone server (including normal IPv6). Setting any of them (including `VPN_GATEWAY6=block`) activates gateway mode.
 
@@ -67,6 +68,10 @@ What happens when the upstream is unavailable:
 
 In every case clients lose internet rather than leaking out the host's real IP.
 
+### Traffic between clients
+
+A gateway applies to traffic for the outside. Clients reach each other through the server whatever gateway they are mapped to, as they do without gateway mode: a `to <VPN_SUBNET>` rule (and `to <IPV6_SUBNET>` where a gateway routes IPv6) is looked at before every gateway and bypass rule. A family that is blocked for a client stays blocked, also toward other clients.
+
 ### On the iptables backend
 
 On a host kernel without nftables (see [[NAS]]) the kill switch is built from iptables-legacy rules and ipsets, and two things work differently because that kernel leaves no choice:
@@ -77,7 +82,7 @@ On a host kernel without nftables (see [[NAS]]) the kill switch is built from ip
 ## IPv6
 
 - **Upstream is IPv4-only** (the NordVPN container is, by default): leave `VPN_GATEWAY6` unset (or set it to `block`). Forwarded client IPv6 is **rejected** (ICMPv6 admin-prohibited) so it can't bypass the IPv4 policy rule, and clients fall back to IPv4 fast.
-- **Upstream is dual-stack**: set `VPN_GATEWAY6` to its IPv6 address. ocserv policy-routes `IPV6_SUBNET` to it with the same fail-closed next-hop guard. This also needs working IPv6 on the Docker network and the upstream forwarding IPv6 (see [Networking NAT and Routing#ipv6](Networking-NAT-and-Routing#ipv6)).
+- **Upstream is dual-stack**: set `VPN_GATEWAY6` to its IPv6 address. ocserv policy-routes `IPV6_SUBNET` to it with the same fail-closed next-hop guard. This also needs working IPv6 on the Docker network and the upstream forwarding IPv6 (see [Networking NAT and Routing#ipv6](Networking-NAT-and-Routing#ipv6)). Clients are masqueraded toward the gateway in both families, so it needs no route back to `IPV6_SUBNET`; `IPV6_NAT` matters only for IPv6 that leaves directly. On a kernel without an IPv6 NAT table (see [[NAS]]) the gateway does need that route.
 - **Keep IPv6 on the ISP**: set `VPN_GATEWAY6=direct` to send unmapped users' IPv6 out the container's own connection while their IPv4 goes through the gateway. Note this exposes their real IPv6 address — only use it when that's intended.
 
 The same three forms (an IP, `direct`, `block`) apply to `VPN_GATEWAY` for IPv4: an IP tunnels unmapped users, `direct`/unset sends them out the ISP, and `block` rejects their IPv4 entirely.

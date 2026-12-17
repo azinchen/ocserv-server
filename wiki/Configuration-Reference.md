@@ -31,7 +31,7 @@ These are read by the container's startup scripts (`backend-functions`) and driv
 | Variable | Default | Description |
 |---|---|---|
 | `IPV6_FORWARD` | `1` | Enable IPv6 forwarding sysctl inside the container. |
-| `IPV6_NAT` | `0` | Enable IPv6 masquerade for `IPV6_SUBNET`. Off by default — see the IPv6 warning below. |
+| `IPV6_NAT` | `0` | Enable IPv6 masquerade for `IPV6_SUBNET` on IPv6 that leaves directly (toward a gateway it is always masqueraded). Off by default — see the IPv6 warning below. |
 | `IPV6_SUBNET` | `fda9:4efe:7e3b:03ea::/64` | IPv6 ULA subnet to masquerade when `IPV6_NAT=1`. |
 
 > **⚠️ IPv6 caveat:** do **not** advertise an IPv6 default route (`route = ::/0`) to clients unless the container actually has working IPv6 egress. By default the Docker bridge has no IPv6 and `IPV6_NAT=0`, so handing clients an IPv6 address + `::/0` route **blackholes their IPv6 traffic** (connections hang until they time out and fall back to IPv4). The maintained samples ship IPv6 **off** for this reason. To enable it properly you need (1) Docker IPv6 networking on the container's network and (2) `IPV6_NAT=1`. See [Networking NAT and Routing#ipv6](Networking-NAT-and-Routing#ipv6).
@@ -54,6 +54,7 @@ Route the client subnet — or individual users — out through upstream VPN con
 | `VPN_GATEWAY_TABLE` | `100` | Routing table used for the gateway default route. Named gateways from `VPN_GATEWAYS` use the following tables (101, 102, …). |
 | `VPN_GATEWAY_RULE_PRIO` | `1000` | Priority of the `from <VPN_SUBNET>` policy rule. |
 | `VPN_GATEWAY_USER_RULE_PRIO` | `900` | Priority of the per-user policy rules; must be numerically lower (= stronger) than `VPN_GATEWAY_RULE_PRIO`. |
+| `VPN_LOCAL_RULE_PRIO` | `700` | Priority of the `to <VPN_SUBNET>` rule that keeps traffic between clients in this container; must be numerically lower (= stronger) than every other gateway and bypass rule priority. |
 
 ### Destination bypass
 
