@@ -174,7 +174,7 @@ RUN echo "**** install security fix packages ****" && \
         protobuf-c=1.5.2-r4 \
         talloc=2.4.4-r1 \
         ca-certificates=20261020-r0 \
-        shadow=4.20.4-r1 \
+        shadow="$(case "$(apk --print-arch)" in aarch64|armhf|armv7) echo 4.20.4-r1 ;; *) echo 4.20.5-r0 ;; esac)" \
         libcap=2.78-r1 \
         nftables=1.1.7-r1 \
         iptables=1.8.13-r0 \
