@@ -16,7 +16,7 @@ RUN set -eux && \
         pkgconf=3.0.11-r0 \
         gnutls-dev=3.8.14-r0 \
         readline-dev=8.3.3-r1 \
-        libtasn1-dev="$(case "$(apk --print-arch)" in aarch64|armhf|armv7) echo 4.21.0-r0 ;; *) echo 4.21.0-r1 ;; esac)" \
+        libtasn1-dev=4.21.0-r1 \
         talloc-dev=2.4.4-r1 \
         libseccomp-dev=2.6.2-r0 \
         libnl3-dev=3.12.0-r0 \
@@ -174,7 +174,7 @@ RUN echo "**** install security fix packages ****" && \
         protobuf-c=1.5.2-r4 \
         talloc=2.4.4-r1 \
         ca-certificates=20261020-r0 \
-        shadow=4.20.4-r1 \
+        shadow=4.20.5-r0 \
         libcap=2.78-r1 \
         nftables=1.1.7-r1 \
         iptables=1.8.13-r0 \
