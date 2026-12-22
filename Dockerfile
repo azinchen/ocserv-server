@@ -17,7 +17,7 @@ RUN set -eux && \
         gnutls-dev=3.8.14-r0 \
         readline-dev=8.3.3-r1 \
         libtasn1-dev=4.21.0-r1 \
-        talloc-dev=2.4.4-r1 \
+        talloc-dev=2.6.0-r0 \
         libseccomp-dev=2.6.2-r0 \
         libnl3-dev=3.12.0-r0 \
         libev-dev=4.33-r1 \
@@ -172,7 +172,7 @@ RUN echo "**** install security fix packages ****" && \
         libev=4.33-r1 \
         lz4-libs=1.10.0-r1 \
         protobuf-c=1.5.2-r4 \
-        talloc=2.4.4-r1 \
+        talloc=2.6.0-r0 \
         ca-certificates=20261020-r0 \
         shadow=4.20.5-r0 \
         libcap=2.78-r1 \
