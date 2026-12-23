@@ -162,6 +162,11 @@ LABEL org.opencontainers.image.title="OpenConnect VPN Server (ocserv) Docker con
 # kernels built without nftables (NAS units). The iptables package is there
 # for its match and target extensions, which iptables-legacy loads.
 RUN echo "**** install security fix packages ****" && \
+    apk --no-cache --no-progress add \
+        busybox=1.38.0-r13 \
+        busybox-binsh=1.38.0-r13 \
+        ssl_client=1.38.0-r13 \
+        && \
     echo "**** install mandatory packages ****" && \
     apk --no-cache --no-progress add \
         gnutls=3.8.14-r0 \
